@@ -1,0 +1,10 @@
+/*.xcodeproj/
+/.build/
+/Core/.build/
+/Core/.swiftpm/
+/.swiftpm/
+/DerivedData/
+/upstream-reference/
+xcuserdata/
+*.xcuserstate
+.DS_Store

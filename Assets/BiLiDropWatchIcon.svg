@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Soft outer icon drop shadow -->
+    <filter id="tileShadow" x="48" y="48" width="928" height="948" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="20" stdDeviation="22" flood-color="#050914" flood-opacity="0.34"/>
+    </filter>
+
+    <!-- Subtle glow behind TV body -->
+    <filter id="tvShadow" x="220" y="250" width="584" height="530" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#040B1A" flood-opacity="0.40"/>
+    </filter>
+
+    <!-- Deep esports navy-slate squircle background -->
+    <linearGradient id="bgGrad" x1="140" y1="110" x2="884" y2="914" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2B48"/>
+      <stop offset="52%" stop-color="#141F36"/>
+      <stop offset="100%" stop-color="#0B1324"/>
+    </linearGradient>
+
+    <!-- Bilibili Cyan top-left bloom -->
+    <radialGradient id="cyanBloom" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(270 240) rotate(45) scale(520)">
+      <stop offset="0%" stop-color="#00AEEC" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#00AEEC" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Overwatch Orange bottom-right bloom -->
+    <radialGradient id="owBloom" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(760 760) rotate(225) scale(540)">
+      <stop offset="0%" stop-color="#FA9C1E" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FA9C1E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Squircle rim highlight -->
+    <linearGradient id="rimStroke" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38"/>
+      <stop offset="50%" stop-color="#64748B" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Overwatch Tactical Split Arc gradients -->
+    <linearGradient id="owArcGrad" x1="250" y1="190" x2="774" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A1A"/>
+      <stop offset="50%" stop-color="#FA9C1E"/>
+      <stop offset="100%" stop-color="#FFD15C"/>
+    </linearGradient>
+
+    <linearGradient id="sideArcGrad" x1="210" y1="512" x2="814" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E2E8F0" stop-opacity="0.92"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#00AEEC" stop-opacity="0.95"/>
+    </linearGradient>
+
+    <!-- TV Pearl-White casing -->
+    <linearGradient id="tvBodyGrad" x1="512" y1="320" x2="512" y2="704" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="72%" stop-color="#F1F6FA"/>
+      <stop offset="100%" stop-color="#DCE7F2"/>
+    </linearGradient>
+
+    <!-- TV Dark Glass Screen -->
+    <linearGradient id="screenGrad" x1="512" y1="378" x2="512" y2="638" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F1B33"/>
+      <stop offset="100%" stop-color="#172A4D"/>
+    </linearGradient>
+
+    <!-- Bilibili Cyan Eyes & Mouth -->
+    <linearGradient id="biliCyan" x1="512" y1="440" x2="512" y2="590" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5CE1FF"/>
+      <stop offset="100%" stop-color="#00AEEC"/>
+    </linearGradient>
+
+    <clipPath id="squircleClip">
+      <rect x="100" y="100" width="824" height="824" rx="185" ry="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main macOS Squircle -->
+  <g filter="url(#tileShadow)">
+    <g clip-path="url(#squircleClip)">
+      <rect x="100" y="100" width="824" height="824" fill="url(#bgGrad)"/>
+      <rect x="100" y="100" width="824" height="824" fill="url(#cyanBloom)"/>
+      <rect x="100" y="100" width="824" height="824" fill="url(#owBloom)"/>
+
+      <!-- Subtle grid accents -->
+      <circle cx="512" cy="524" r="338" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="2"/>
+    </g>
+    <rect x="102" y="102" width="820" height="820" rx="183" ry="183" stroke="url(#rimStroke)" stroke-width="4"/>
+  </g>
+
+  <!-- Overwatch-Style Split Tactical Ring -->
+  <!-- Top warm Overwatch Orange arc (approx 212deg to 328deg) -->
+  <path d="M 278 334 A 298 298 0 0 1 746 334"
+        stroke="url(#owArcGrad)" stroke-width="34" stroke-linecap="round"/>
+
+  <!-- Left & Right / Bottom Bilibili-Cyan & Silver split arcs -->
+  <path d="M 780 398 A 298 298 0 0 1 650 788"
+        stroke="url(#sideArcGrad)" stroke-width="30" stroke-linecap="round"/>
+  <path d="M 374 788 A 298 298 0 0 1 244 398"
+        stroke="url(#sideArcGrad)" stroke-width="30" stroke-linecap="round"/>
+
+  <!-- Small bottom drop chevron accent completing the Overwatch ring silhouette -->
+  <path d="M 464 812 L 512 848 L 560 812"
+        stroke="#FA9C1E" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Bilibili Little TV Centerpiece -->
+  <g filter="url(#tvShadow)">
+    <!-- Twin Antennae -->
+    <path d="M 392 262 L 458 342" stroke="#F8FBFF" stroke-width="24" stroke-linecap="round"/>
+    <path d="M 632 262 L 566 342" stroke="#F8FBFF" stroke-width="24" stroke-linecap="round"/>
+
+    <!-- Feet -->
+    <rect x="358" y="658" width="44" height="44" rx="18" fill="#DCE7F2"/>
+    <rect x="622" y="658" width="44" height="44" rx="18" fill="#DCE7F2"/>
+
+    <!-- TV Outer Frame -->
+    <rect x="292" y="340" width="440" height="332" rx="74" fill="url(#tvBodyGrad)" stroke="#FFFFFF" stroke-width="4"/>
+
+    <!-- Inner Glass Screen -->
+    <rect x="328" y="376" width="368" height="248" rx="46" fill="url(#screenGrad)"/>
+
+    <!-- Screen upper glossy reflection -->
+    <path d="M 358 392 H 666 C 676 392 684 400 684 410 V 438 C 600 418 424 418 340 438 V 410 C 340 400 348 392 358 392 Z"
+          fill="#FFFFFF" fill-opacity="0.09"/>
+
+    <!-- Classic Cute Bilibili Eyes (tilted happy dashes) & 'w' Smile -->
+    <path d="M 402 490 L 452 476" stroke="url(#biliCyan)" stroke-width="26" stroke-linecap="round"/>
+    <path d="M 622 490 L 572 476" stroke="url(#biliCyan)" stroke-width="26" stroke-linecap="round"/>
+    <!-- Cute cat mouth -->
+    <path d="M 476 544 Q 494 568 512 544 Q 530 568 548 544"
+          stroke="url(#biliCyan)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Golden Drop Sparkle Badge at top-right of ring -->
+  <path d="M 786 204 L 798 238 L 832 250 L 798 262 L 786 296 L 774 262 L 740 250 L 774 238 Z"
+        fill="#FFD15C"/>
+</svg>

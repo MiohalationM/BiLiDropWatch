@@ -1,0 +1,27 @@
+name: BiLiDropWatch
+options:
+  deploymentTarget:
+    macOS: "14.0"
+packages:
+  DropsCore:
+    path: Core
+targets:
+  BiLiDropWatch:
+    type: application
+    platform: macOS
+    sources: [App]
+    dependencies:
+      - package: DropsCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.miohalationm.bilidropwatch
+        PRODUCT_NAME: BiLiDropWatch
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_NSHumanReadableCopyright: Copyright © 2026 Miohalation. Licensed under GPL-3.0.
+        SWIFT_VERSION: "6.0"
+        ARCHS: arm64
+        CODE_SIGN_IDENTITY: "-"
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: 1
