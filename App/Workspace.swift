@@ -228,6 +228,7 @@ final class Workspace {
     private var startGuardTask: Task<Void, Never>?
     private var sleepActivity: NSObjectProtocol?
     private var consecutiveAllClaimedPolls = 0
+    private var sessionSuppressAutoStop = false
     private var snapshotPollTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
@@ -321,18 +322,73 @@ final class Workspace {
         selectedAccountSync?.taskMonitorDegraded == true
     }
 
+    var participatingAccounts: [Account] {
+        let selected = accounts.filter { syncedAccounts.contains($0.id) && !accountsBeingRemoved.contains($0.id) }
+        if !selected.isEmpty { return selected }
+        if let current = account, !accountsBeingRemoved.contains(current.id) { return [current] }
+        return []
+    }
+
     var claimableCount: Int {
         let selectedCount = selectedAccountSync?.claimableCount ?? 0
-        guard guarding else { return selectedCount }
         let scope = currentRoomScopeKey
-        var participating = accounts.map(\.id).filter { syncedAccounts.contains($0) }
-        if participating.isEmpty, let selectedID { participating = [selectedID] }
-        let totalParticipating = participating.reduce(0) { sum, uid in
-            guard let sync = accountSync[uid],
+        let participating = participatingAccounts
+        guard !participating.isEmpty else { return selectedCount }
+        let totalParticipating = participating.reduce(0) { sum, acc in
+            guard let sync = accountSync[acc.id],
                   sync.roomScopeKey.isEmpty || sync.roomScopeKey == scope else { return sum }
             return sum + sync.claimableCount
         }
         return max(selectedCount, totalParticipating)
+    }
+
+    var nextUpcomingStage: UpcomingStageInfo? {
+        GuardActionResolver.nextUpcomingStage(from: rewardStageGroups)
+    }
+
+    var heroActionState: GuardActionPresentation {
+        let participating = participatingAccounts
+        let scope = currentRoomScopeKey
+        let selectedNeedsLogin = selectedID.map { accountsNeedingLogin.contains($0) } ?? false
+        let selectedAllClaimed = selectedAccountSync?.overallProgress.allClaimed == true
+            && (selectedAccountSync?.claimableCount ?? 0) == 0
+
+        var allClaimed = !participating.isEmpty
+        var allWatchDone = !participating.isEmpty
+        var unfinishedCount = 0
+
+        for acc in participating {
+            guard let sync = accountSync[acc.id],
+                  sync.lastSync != nil,
+                  sync.roomScopeKey == scope else {
+                allClaimed = false
+                allWatchDone = false
+                unfinishedCount += 1
+                continue
+            }
+            let accClaimed = sync.overallProgress.allClaimed && sync.claimableCount == 0 && !sync.claiming
+            let accWatchDone = sync.overallProgress.allCompleted || sync.overallProgress.allClaimed
+            if !accClaimed {
+                allClaimed = false
+                unfinishedCount += 1
+            }
+            if !accWatchDone {
+                allWatchDone = false
+            }
+        }
+
+        return GuardActionResolver.resolve(GuardActionInput(
+            accountCount: accounts.count,
+            guarding: guarding,
+            selectedAccountNeedsLogin: selectedNeedsLogin,
+            selectedAccountAllClaimed: selectedAllClaimed,
+            allParticipatingClaimed: allClaimed,
+            allParticipatingWatchCompleted: allWatchDone,
+            unfinishedParticipatingCount: unfinishedCount,
+            claimableCount: claimableCount,
+            isClaiming: isClaiming,
+            autoStopWhenCompleted: autoStopWhenCompleted
+        ))
     }
 
     var hasClaimableRewards: Bool {
@@ -583,7 +639,7 @@ final class Workspace {
         }
     }
 
-    func startGuard() {
+    func startGuard(ignoreAutoStopForSession: Bool = false) {
         guard !guarding else { return }
         guard !isClaiming else {
             message = "领奖完成后即可开始挂宝"
@@ -612,6 +668,7 @@ final class Workspace {
         snapshotPollTask?.cancel()
         actionMessage = nil
         consecutiveAllClaimedPolls = 0
+        sessionSuppressAutoStop = ignoreAutoStopForSession
         guarding = true
         beginPreventSleep()
         telemetry.reset()
@@ -735,13 +792,14 @@ final class Workspace {
                     }
                     self.guardSessionToken &+= 1
                     self.guarding = false
+                    self.sessionSuppressAutoStop = false
                     self.multiWatcher = nil
                     self.snapshotPollTask = nil
                     self.telemetry.reset()
                     self.endPreventSleep()
                     break
                 }
-                if self.autoStopWhenCompleted && self.guarding && !snap.accounts.isEmpty {
+                if self.autoStopWhenCompleted && !self.sessionSuppressAutoStop && self.guarding && !snap.accounts.isEmpty {
                     let allClaimed = snap.accounts.allSatisfy { acc in
                         guard let focused = acc.focusedGroup, !focused.nodes.isEmpty else { return false }
                         return focused.allReceived && !acc.claiming && !acc.allTasks.contains(where: \.isClaimable)
@@ -772,6 +830,7 @@ final class Workspace {
         snapshotPollTask?.cancel()
         snapshotPollTask = nil
         consecutiveAllClaimedPolls = 0
+        sessionSuppressAutoStop = false
         endPreventSleep()
         let coordinator = multiWatcher
         multiWatcher = nil

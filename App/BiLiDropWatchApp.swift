@@ -299,19 +299,7 @@ private struct MenuBarPopoverView: View {
 
             Divider()
 
-            HStack(spacing: 8) {
-                Button(model.guarding ? "停止挂宝" : "开始挂宝") {
-                    model.toggleGuard()
-                }
-                .dashboardActionButton(prominent: true, tint: model.guarding ? .red : .green)
-                .disabled(!model.guarding && (model.accounts.isEmpty || model.roomID == nil))
-
-                Button(model.claimableCount > 0 ? "领奖 (\(model.claimableCount))" : "立即领奖") {
-                    model.claimNow()
-                }
-                .dashboardActionButton(prominent: model.claimableCount > 0, tint: model.claimableCount > 0 ? .orange : nil)
-                .disabled(model.isClaiming || model.accounts.isEmpty || model.roomID == nil)
-            }
+            menuBarActionRow(state: model.heroActionState)
 
             HStack {
                 Button("打开主窗口") {
@@ -334,5 +322,68 @@ private struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 300)
+    }
+
+    @ViewBuilder
+    private func menuBarActionRow(state: GuardActionPresentation) -> some View {
+        switch state.primary {
+        case .completedResting:
+            HStack(spacing: 8) {
+                Label("本场已领完", systemImage: "checkmark.circle.fill")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.green)
+                Spacer()
+                Button(model.refreshing ? "刷新中…" : "刷新", action: model.refresh)
+                    .dashboardActionButton()
+                    .controlSize(.small)
+                    .disabled(model.refreshing || model.roomID == nil)
+            }
+
+        case .standbyWatch:
+            HStack(spacing: 8) {
+                Button("继续挂机守候") { model.startGuard() }
+                    .dashboardActionButton()
+                    .disabled(model.roomID == nil)
+            }
+
+        case let .claimAllPrimary(count, claiming):
+            HStack(spacing: 8) {
+                Button(claiming ? "领奖中…" : "领奖 (\(count))") {
+                    model.claimNow()
+                }
+                .dashboardActionButton(prominent: true, tint: .orange)
+                .disabled(claiming || model.roomID == nil)
+            }
+
+        case .signIn, .relogin:
+            HStack(spacing: 8) {
+                Button(state.primary == .signIn ? "前往主窗口登录" : "前往主窗口重新登录") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "workspace")
+                }
+                .dashboardActionButton(prominent: true, tint: state.primary == .signIn ? .accentColor : .orange)
+            }
+
+        case .stopGuard, .startGuard:
+            HStack(spacing: 8) {
+                if case .stopGuard = state.primary {
+                    Button("停止挂宝") { model.stopGuard() }
+                        .dashboardActionButton(prominent: true, tint: .red)
+                } else if case let .startGuard(remaining) = state.primary {
+                    let title = remaining.map { "挂其余 \($0) 个账号" } ?? "开始挂宝"
+                    Button(title) { model.startGuard() }
+                        .dashboardActionButton(prominent: true, tint: .green)
+                        .disabled(model.roomID == nil)
+                }
+
+                if let claimCount = state.secondaryClaimCount {
+                    Button(state.isClaimingSecondary ? "领奖中…" : "领奖 (\(claimCount))") {
+                        model.claimNow()
+                    }
+                    .dashboardActionButton(prominent: true, tint: .orange)
+                    .disabled(state.isClaimingSecondary || model.roomID == nil)
+                }
+            }
+        }
     }
 }

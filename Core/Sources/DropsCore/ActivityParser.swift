@@ -166,6 +166,22 @@ public struct TaskStageGroup: Sendable, Equatable, Identifiable {
     public let activeStart: TimeInterval?
     public let activeEnd: TimeInterval?
 
+    public init(
+        label: String,
+        sortIndex: Int,
+        nodes: [ActivityTaskNode],
+        isFocused: Bool,
+        activeStart: TimeInterval?,
+        activeEnd: TimeInterval?
+    ) {
+        self.label = label
+        self.sortIndex = sortIndex
+        self.nodes = nodes
+        self.isFocused = isFocused
+        self.activeStart = activeStart
+        self.activeEnd = activeEnd
+    }
+
     public var receivedCount: Int { nodes.filter(\.isReceived).count }
     public var claimableCount: Int { nodes.filter(\.isClaimable).count }
     public var allReceived: Bool { !nodes.isEmpty && nodes.allSatisfy(\.isReceived) }

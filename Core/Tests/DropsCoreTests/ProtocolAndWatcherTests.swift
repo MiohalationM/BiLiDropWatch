@@ -989,6 +989,155 @@ func accountsStartWithoutWaitingForTheBatchClaimInterval(count: Int) async {
     _ = await coordinator.stop()
 }
 
+@Test func guardActionResolverCoversAllStates() {
+    // 1. No accounts -> single sign-in action, no claim button
+    let emptyState = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 0,
+        guarding: false,
+        selectedAccountNeedsLogin: false,
+        selectedAccountAllClaimed: false,
+        allParticipatingClaimed: false,
+        allParticipatingWatchCompleted: false,
+        unfinishedParticipatingCount: 0,
+        claimableCount: 0,
+        isClaiming: false,
+        autoStopWhenCompleted: true
+    ))
+    #expect(emptyState == GuardActionPresentation(primary: .signIn))
+
+    // 2. Needs relogin -> single relogin action
+    let reloginState = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 1,
+        guarding: false,
+        selectedAccountNeedsLogin: true,
+        selectedAccountAllClaimed: false,
+        allParticipatingClaimed: false,
+        allParticipatingWatchCompleted: false,
+        unfinishedParticipatingCount: 1,
+        claimableCount: 2,
+        isClaiming: false,
+        autoStopWhenCompleted: true
+    ))
+    #expect(reloginState == GuardActionPresentation(primary: .relogin))
+
+    // 3. Guarding with 0 claimables hides claim button
+    let guardingQuiet = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 1,
+        guarding: true,
+        selectedAccountNeedsLogin: false,
+        selectedAccountAllClaimed: false,
+        allParticipatingClaimed: false,
+        allParticipatingWatchCompleted: false,
+        unfinishedParticipatingCount: 1,
+        claimableCount: 0,
+        isClaiming: false,
+        autoStopWhenCompleted: true
+    ))
+    #expect(guardingQuiet == GuardActionPresentation(primary: .stopGuard, secondaryClaimCount: nil, isClaimingSecondary: false))
+
+    // 4. Guarding with 2 claimables shows orange claim count
+    let guardingClaimable = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 1,
+        guarding: true,
+        selectedAccountNeedsLogin: false,
+        selectedAccountAllClaimed: false,
+        allParticipatingClaimed: false,
+        allParticipatingWatchCompleted: false,
+        unfinishedParticipatingCount: 1,
+        claimableCount: 2,
+        isClaiming: false,
+        autoStopWhenCompleted: true
+    ))
+    #expect(guardingClaimable == GuardActionPresentation(primary: .stopGuard, secondaryClaimCount: 2, isClaimingSecondary: false))
+
+    // 5. Watch completed + claimables pending -> claim becomes primary action
+    let claimPrimary = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 1,
+        guarding: false,
+        selectedAccountNeedsLogin: false,
+        selectedAccountAllClaimed: false,
+        allParticipatingClaimed: false,
+        allParticipatingWatchCompleted: true,
+        unfinishedParticipatingCount: 1,
+        claimableCount: 3,
+        isClaiming: false,
+        autoStopWhenCompleted: true
+    ))
+    #expect(claimPrimary == GuardActionPresentation(primary: .claimAllPrimary(count: 3, claiming: false)))
+
+    // 6. All claimed + autoStop ON -> resting completed state with force-start hatch
+    let completedResting = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 1,
+        guarding: false,
+        selectedAccountNeedsLogin: false,
+        selectedAccountAllClaimed: true,
+        allParticipatingClaimed: true,
+        allParticipatingWatchCompleted: true,
+        unfinishedParticipatingCount: 0,
+        claimableCount: 0,
+        isClaiming: false,
+        autoStopWhenCompleted: true
+    ))
+    #expect(completedResting == GuardActionPresentation(
+        primary: .completedResting,
+        secondaryClaimCount: nil,
+        isClaimingSecondary: false,
+        showForceStartMenuAction: true,
+        showsCompletedBadge: true
+    ))
+
+    // 7. All claimed + autoStop OFF -> standby watch mode
+    let standby = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 1,
+        guarding: false,
+        selectedAccountNeedsLogin: false,
+        selectedAccountAllClaimed: true,
+        allParticipatingClaimed: true,
+        allParticipatingWatchCompleted: true,
+        unfinishedParticipatingCount: 0,
+        claimableCount: 0,
+        isClaiming: false,
+        autoStopWhenCompleted: false
+    ))
+    #expect(standby == GuardActionPresentation(
+        primary: .standbyWatch,
+        secondaryClaimCount: nil,
+        isClaimingSecondary: false,
+        showForceStartMenuAction: false,
+        showsCompletedBadge: true
+    ))
+
+    // 8. Multi-account: selected account done, 1 participating account still unfinished
+    let multiRemaining = GuardActionResolver.resolve(GuardActionInput(
+        accountCount: 2,
+        guarding: false,
+        selectedAccountNeedsLogin: false,
+        selectedAccountAllClaimed: true,
+        allParticipatingClaimed: false,
+        allParticipatingWatchCompleted: false,
+        unfinishedParticipatingCount: 1,
+        claimableCount: 0,
+        isClaiming: false,
+        autoStopWhenCompleted: true
+    ))
+    #expect(multiRemaining == GuardActionPresentation(primary: .startGuard(remainingAccounts: 1)))
+}
+
+@Test func nextUpcomingStageSelectsEarliestFutureStageInBilibiliTimeZone() {
+    // 2026-12-03 18:00:00 UTC+8
+    let now: TimeInterval = 1_796_292_000
+    let stages = [
+        TaskStageGroup(label: "DAY1-2", sortIndex: 0, nodes: [], isFocused: true, activeStart: now - 3600, activeEnd: now + 3600),
+        TaskStageGroup(label: "DAY5", sortIndex: 2, nodes: [], isFocused: false, activeStart: now + 172_800, activeEnd: now + 259_200),
+        TaskStageGroup(label: "DAY3", sortIndex: 1, nodes: [], isFocused: false, activeStart: now + 86_400, activeEnd: now + 172_800),
+    ]
+
+    let upcoming = GuardActionResolver.nextUpcomingStage(from: stages, now: now)
+    #expect(upcoming?.label == "DAY3")
+    #expect(upcoming?.formattedStartTime == "12月4日 18:00")
+    #expect(GuardActionResolver.nextUpcomingStage(from: stages, now: now + 300_000) == nil)
+}
+
 @Test(arguments: [true, false])
 func singleAndBatchClaimsShareOneSlotPerAccount(singleFirst: Bool) async {
     let backend = MockWatchBackend()

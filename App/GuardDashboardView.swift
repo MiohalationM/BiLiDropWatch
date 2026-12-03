@@ -4,6 +4,7 @@ import SwiftUI
 
 struct GuardDashboardView: View {
     @Bindable var model: Workspace
+    @Environment(\.colorScheme) private var scheme
     @State private var channelDetailsPresented = false
     @State private var manualActivitySheetPresented = false
     @State private var roomPopoverPresented = false
@@ -60,6 +61,7 @@ struct GuardDashboardView: View {
         let stats = model.overallWatchProgress
         let focused = model.currentFocusedGroup
         let anyDegraded = model.selectedAccountTaskMonitorDegraded
+        let actionState = model.heroActionState
 
         return VStack(alignment: .leading, spacing: 16) {
             // Top room identity band
@@ -105,6 +107,13 @@ struct GuardDashboardView: View {
                     }
 
                     Menu {
+                        if actionState.showForceStartMenuAction {
+                            Button("强制开始挂宝（本次不自动停止）") {
+                                model.startGuard(ignoreAutoStopForSession: true)
+                            }
+                            .disabled(model.roomID == nil)
+                            Divider()
+                        }
                         if !model.guarding {
                             Button("切换直播间…") {
                                 roomDraft = model.roomInput
@@ -188,28 +197,8 @@ struct GuardDashboardView: View {
 
             Spacer(minLength: 4)
 
-            // Bottom commanding focal CTA bar
-            HStack(spacing: 12) {
-                primaryHeroGuardButton
-                    .frame(maxWidth: .infinity)
-
-                Button {
-                    model.claimNow()
-                } label: {
-                    Label(claimButtonTitle, systemImage: "gift.fill")
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                }
-                .controlSize(.large)
-                .buttonBorderShape(.roundedRectangle(radius: 12))
-                .dashboardActionButton(
-                    prominent: model.claimableCount > 0,
-                    tint: model.claimableCount > 0 ? .orange : nil
-                )
-                .disabled(model.isClaiming || model.accounts.isEmpty || model.roomID == nil)
-                .frame(width: 176)
-            }
+            // Bottom state-driven focal CTA / completion bar
+            heroActionBar(state: actionState)
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -227,8 +216,109 @@ struct GuardDashboardView: View {
     }
 
     @ViewBuilder
-    private var primaryHeroGuardButton: some View {
-        if model.accounts.isEmpty {
+    private func heroActionBar(state: GuardActionPresentation) -> some View {
+        switch state.primary {
+        case .completedResting:
+            HStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                    Text(completedStatusBarText)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    Button(model.refreshing ? "刷新中…" : "刷新", action: model.refresh)
+                        .dashboardActionButton()
+                        .controlSize(.small)
+                        .disabled(model.refreshing || model.roomID == nil)
+                    if model.activityURL != nil {
+                        Button("活动页", action: model.openActivity)
+                            .dashboardActionButton()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                Color.green.opacity(scheme == .dark ? 0.12 : 0.08),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.green.opacity(0.24), lineWidth: 0.75)
+            }
+
+        case .standbyWatch:
+            HStack(spacing: 12) {
+                Button {
+                    model.startGuard()
+                } label: {
+                    Label("继续挂机守候", systemImage: "moon.stars.fill")
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                }
+                .controlSize(.large)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .dashboardActionButton(prominent: false)
+                .disabled(model.roomID == nil)
+                .frame(maxWidth: .infinity)
+
+                if model.activityURL != nil {
+                    Button(action: model.openActivity) {
+                        Label("活动页", systemImage: "safari")
+                            .font(.body.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                    }
+                    .controlSize(.large)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .dashboardActionButton()
+                    .frame(width: 132)
+                }
+            }
+
+        case let .claimAllPrimary(count, claiming):
+            HStack(spacing: 12) {
+                Button {
+                    model.claimNow()
+                } label: {
+                    Label(
+                        claiming ? "领奖中…" : "领取全部奖励 (\(count))",
+                        systemImage: "gift.fill"
+                    )
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                }
+                .controlSize(.large)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .dashboardActionButton(prominent: true, tint: .orange)
+                .disabled(claiming || model.roomID == nil)
+                .frame(maxWidth: .infinity)
+
+                if model.activityURL != nil {
+                    Button(action: model.openActivity) {
+                        Label("活动页", systemImage: "safari")
+                            .font(.body.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                    }
+                    .controlSize(.large)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .dashboardActionButton()
+                    .frame(width: 120)
+                }
+            }
+
+        case .signIn:
             Button {
                 model.beginLogin()
             } label: {
@@ -240,9 +330,13 @@ struct GuardDashboardView: View {
             .controlSize(.large)
             .buttonBorderShape(.roundedRectangle(radius: 12))
             .dashboardActionButton(prominent: true, tint: .accentColor)
-        } else if let uid = model.selectedID, model.accountsNeedingLogin.contains(uid), !model.guarding {
+            .frame(maxWidth: .infinity)
+
+        case .relogin:
             Button {
-                model.beginLogin(replacing: uid)
+                if let uid = model.selectedID {
+                    model.beginLogin(replacing: uid)
+                }
             } label: {
                 Label("重新登录账号", systemImage: "arrow.triangle.2.circlepath")
                     .font(.body.weight(.semibold))
@@ -252,32 +346,65 @@ struct GuardDashboardView: View {
             .controlSize(.large)
             .buttonBorderShape(.roundedRectangle(radius: 12))
             .dashboardActionButton(prominent: true, tint: .orange)
-        } else if model.guarding {
-            Button {
-                model.stopGuard()
-            } label: {
-                Label("停止挂宝", systemImage: "stop.fill")
-                    .font(.body.weight(.semibold))
+            .frame(maxWidth: .infinity)
+
+        case .stopGuard, .startGuard:
+            HStack(spacing: 12) {
+                if case .stopGuard = state.primary {
+                    Button {
+                        model.stopGuard()
+                    } label: {
+                        Label("停止挂宝", systemImage: "stop.fill")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                    }
+                    .controlSize(.large)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .dashboardActionButton(prominent: true, tint: .red)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-            }
-            .controlSize(.large)
-            .buttonBorderShape(.roundedRectangle(radius: 12))
-            .dashboardActionButton(prominent: true, tint: .red)
-        } else {
-            Button {
-                model.startGuard()
-            } label: {
-                Label("开始挂宝", systemImage: "play.fill")
-                    .font(.body.weight(.semibold))
+                } else if case let .startGuard(remainingAccounts) = state.primary {
+                    let startTitle = remainingAccounts.map { "继续挂其余 \($0) 个账号" } ?? "开始挂宝"
+                    Button {
+                        model.startGuard()
+                    } label: {
+                        Label(startTitle, systemImage: "play.fill")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                    }
+                    .controlSize(.large)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .dashboardActionButton(prominent: true, tint: .green)
+                    .disabled(model.roomID == nil)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
+                }
+
+                if let claimCount = state.secondaryClaimCount {
+                    let title = state.isClaimingSecondary ? "领奖中…" : "领取全部 (\(claimCount))"
+                    Button {
+                        model.claimNow()
+                    } label: {
+                        Label(title, systemImage: "gift.fill")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                    }
+                    .controlSize(.large)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .dashboardActionButton(prominent: true, tint: .orange)
+                    .disabled(state.isClaimingSecondary || model.roomID == nil)
+                    .frame(width: 168)
+                }
             }
-            .controlSize(.large)
-            .buttonBorderShape(.roundedRectangle(radius: 12))
-            .dashboardActionButton(prominent: true, tint: .green)
-            .disabled(model.roomID == nil)
         }
+    }
+
+    private var completedStatusBarText: String {
+        if let next = model.nextUpcomingStage {
+            return "下一场 \(next.label) · \(next.formattedStartTime) 开放"
+        }
+        return "当前场次奖励已全部领完"
     }
 
     @ViewBuilder
@@ -391,18 +518,22 @@ struct GuardDashboardView: View {
     private var idleConfigCard: some View {
         let presets = [10, 50, 100, 200]
         let isCustomPreset = !presets.contains(model.watchThreads)
+        let isCompleted = model.heroActionState.showsCompletedBadge
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Text("加速与策略")
                     .font(.headline)
                 Spacer()
-                Text("待机")
+                Text(isCompleted ? "已完成" : "待机")
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-                    .foregroundStyle(.secondary)
+                    .background(
+                        isCompleted ? Color.green.opacity(0.14) : Color.primary.opacity(0.06),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(isCompleted ? Color.green : Color.secondary)
             }
 
             Divider().opacity(0.3)
@@ -544,12 +675,6 @@ struct GuardDashboardView: View {
         return "\(online)"
     }
 
-    private var claimButtonTitle: String {
-        if model.isClaiming { return "领奖中…" }
-        if model.claimableCount > 0 { return "领取全部 (\(model.claimableCount))" }
-        return "领取全部可领"
-    }
-
     @ViewBuilder
     private var liveBadge: some View {
         if let info = model.roomInfo, info.roomID > 0 {
@@ -599,6 +724,11 @@ struct GuardDashboardView: View {
             } else {
                 pieces.append("已确认 \(ActivityParser.formatMinutes(stats.current)) / \(ActivityParser.formatMinutes(stats.target)) 分钟")
             }
+        }
+        if stats.allClaimed, case let .startGuard(remaining?) = model.heroActionState.primary {
+            pieces.append("另有 \(remaining) 个参与账号待完成")
+        } else if stats.allClaimed, model.heroActionState.primary != .completedResting, let next = model.nextUpcomingStage {
+            pieces.append("下一场 \(next.label) · \(next.formattedStartTime) 开放")
         }
         if pieces.isEmpty {
             pieces.append("关闭窗口后仍可在菜单栏后台运行")
