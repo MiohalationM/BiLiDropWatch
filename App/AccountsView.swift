@@ -49,9 +49,6 @@ struct AccountsView: View {
             .padding(.horizontal, 24)
             .padding(.top, 18)
             .padding(.bottom, 26)
-            .background(alignment: .topLeading) {
-                ScrollEdgeBounce().frame(width: 0, height: 0)
-            }
         }
         .sheet(isPresented: $importPresented) {
             CookieImportSheet(model: model)

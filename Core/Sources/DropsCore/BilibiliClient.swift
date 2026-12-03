@@ -354,7 +354,15 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
         guard let normalized = Bilibili.roomID(roomID) else {
             throw BilibiliAPIError.invalidResponse("直播间号格式不正确，无法自动获取任务 ID")
         }
-        let targetURL = activityURL ?? Bilibili.roomURL(normalized)
+        let targetURL: URL
+        if let activityURL {
+            guard let officialURL = Bilibili.officialURL(activityURL.absoluteString) else {
+                throw BilibiliAPIError.invalidResponse("活动页须使用 HTTPS 的 B 站链接")
+            }
+            targetURL = officialURL
+        } else {
+            targetURL = Bilibili.roomURL(normalized)
+        }
         var request = URLRequest(url: targetURL, timeoutInterval: 15)
         request.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
@@ -673,7 +681,7 @@ private final class BilibiliRedirectGuard: NSObject, URLSessionTaskDelegate {
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        if let host = request.url?.host, Bilibili.isBilibiliHost(host) {
+        if let url = request.url, Bilibili.officialURL(url.absoluteString) != nil {
             completionHandler(request)
         } else {
             completionHandler(nil)

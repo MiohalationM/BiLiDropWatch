@@ -169,8 +169,8 @@ final class Workspace {
     var accounts: [Account] = []
     var selectedID: Int64? { didSet { if selectedID != oldValue { switchAccount() } } }
     var roomInput = Bilibili.defaultRoom { didSet { prefs.set(roomInput, forKey: "room") } }
-    var taskInput = "" { didSet { prefs.set(taskInput, forKey: "taskIDs") } }
-    var activityInput = "" { didSet { prefs.set(activityInput, forKey: "activityURL") } }
+    private(set) var taskInput = "" { didSet { prefs.set(taskInput, forKey: "taskIDs") } }
+    private(set) var activityInput = "" { didSet { prefs.set(activityInput, forKey: "activityURL") } }
     private let defaultPollSeconds = 10
     var watchThreads = 1 { didSet { prefs.set(watchThreads, forKey: "watchThreads") } }
     var autoClaim = true {
@@ -194,7 +194,8 @@ final class Workspace {
     let telemetry = GuardTelemetryModel()
     var selectedRewardStage: String? = nil
     var oneShotClaiming = false
-    var claimingTaskIDs: Set<String> = []
+    private var accountsClaimingSingle: Set<Int64> = []
+    private var accountsBeingRemoved: Set<Int64> = []
     var helpSheetPresented = false
     var aboutSheetPresented = false
     let updater = UpdateChecker()
@@ -339,9 +340,14 @@ final class Workspace {
     }
 
     var isClaiming: Bool {
-        if oneShotClaiming || !claimingTaskIDs.isEmpty { return true }
+        if oneShotClaiming || !accountsClaimingSingle.isEmpty { return true }
         return selectedAccountSync?.claiming == true
             || (guarding && accountSync.values.contains(where: \.claiming))
+    }
+
+    var isSelectedAccountClaiming: Bool {
+        oneShotClaiming || selectedAccountSync?.claiming == true
+            || selectedID.map { accountsClaimingSingle.contains($0) } == true
     }
 
     var selectedAccountCookieHealth: CookieHealth? {
@@ -522,7 +528,9 @@ final class Workspace {
     }
 
     func remove(_ uid: Int64) {
+        guard accountsBeingRemoved.insert(uid).inserted else { return }
         Task {
+            defer { accountsBeingRemoved.remove(uid) }
             if let coordinator = multiWatcher, guarding {
                 let remainingActive = await coordinator.stopAccount(uid)
                 let residualEvents = await coordinator.drainEvents()
@@ -577,13 +585,17 @@ final class Workspace {
 
     func startGuard() {
         guard !guarding else { return }
+        guard !isClaiming else {
+            message = "领奖完成后即可开始挂宝"
+            return
+        }
         guard let targetRoomID = roomID else {
             message = "请输入有效的直播间号或链接"
             return
         }
 
-        var participating = accounts.filter { syncedAccounts.contains($0.id) }
-        if participating.isEmpty, let current = account {
+        var participating = accounts.filter { syncedAccounts.contains($0.id) && !accountsBeingRemoved.contains($0.id) }
+        if participating.isEmpty, let current = account, !accountsBeingRemoved.contains(current.id) {
             participating = [current]
             setSync(true, for: current.id)
         }
@@ -640,6 +652,9 @@ final class Workspace {
                 return
             }
 
+            optionsList.removeAll { opt in
+                self.accountsBeingRemoved.contains(opt.accountID) || !self.accounts.contains { $0.id == opt.accountID }
+            }
             guard !optionsList.isEmpty else {
                 self.guardSessionToken &+= 1
                 self.guarding = false
@@ -808,7 +823,8 @@ final class Workspace {
     // MARK: - Claiming & Manual Refresh
 
     func claimNow() {
-        if let coordinator = multiWatcher, guarding {
+        if guarding {
+            guard let coordinator = multiWatcher else { return }
             Task {
                 await coordinator.claimCompletedTasks()
                 log("领奖", "已触发批量领奖")
@@ -816,10 +832,10 @@ final class Workspace {
             return
         }
 
-        guard !oneShotClaiming else { return }
+        guard !oneShotClaiming, accountsClaimingSingle.isEmpty else { return }
         guard let targetRoomID = roomID else { return }
-        var targets = accounts.filter { syncedAccounts.contains($0.id) }
-        if targets.isEmpty, let current = account { targets = [current] }
+        var targets = accounts.filter { syncedAccounts.contains($0.id) && !accountsBeingRemoved.contains($0.id) }
+        if targets.isEmpty, let current = account, !accountsBeingRemoved.contains(current.id) { targets = [current] }
         guard !targets.isEmpty else {
             message = "请先登录 B 站账号"
             return
@@ -835,6 +851,7 @@ final class Workspace {
             for acc in targets {
                 do {
                     let cookies = try await CredentialStore.shared.load(acc.id)
+                    guard accounts.contains(where: { $0.id == acc.id }), !accountsBeingRemoved.contains(acc.id) else { continue }
                     let header = SessionCookie.header(cookies)
                     guard !header.isEmpty else { throw BiliError.signedOut }
                     let watcher = LiveWatcher(options: WatchOptions(
@@ -850,10 +867,12 @@ final class Workspace {
                     await watcher.claimCompletedTasks()
                     await watcher.awaitClaimForTest()
                     let snap = await watcher.snapshot(includeWorkers: false)
-                    var sync = accountSync[acc.id, default: AccountSync()]
-                    sync.applyTasks(snap.allTasks, focused: snap.focusedGroup, scopeKey: scopeKey)
-                    sync.lastSync = snap.lastTaskSync ?? sync.lastSync
-                    accountSync[acc.id] = sync
+                    if currentRoomScopeKey == scopeKey, accounts.contains(where: { $0.id == acc.id }) {
+                        var sync = accountSync[acc.id, default: AccountSync()]
+                        sync.applyTasks(snap.allTasks, focused: snap.focusedGroup, scopeKey: scopeKey)
+                        sync.lastSync = snap.lastTaskSync ?? sync.lastSync
+                        accountSync[acc.id] = sync
+                    }
                     for ev in await watcher.drainEvents() {
                         log(ev.category, "[\(acc.displayName)] \(ev.message)")
                         if ev.notify { notify("[\(acc.displayName)] \(ev.message)", level: ev.level) }
@@ -867,16 +886,17 @@ final class Workspace {
     }
 
     func claimSingleReward(_ node: ActivityTaskNode) {
-        guard let acc = account, let targetRoomID = roomID, !claimingTaskIDs.contains(node.id) else {
+        guard let acc = account, let targetRoomID = roomID, !isSelectedAccountClaiming,
+              !accountsBeingRemoved.contains(acc.id), !guarding || multiWatcher != nil else {
             return
         }
-        claimingTaskIDs.insert(node.id)
+        accountsClaimingSingle.insert(acc.id)
         let scopeKey = currentRoomScopeKey
         let manualIDs = Bilibili.taskIDs(taskInput)
         let customActivityURL = Bilibili.officialURL(activityInput)
 
         Task {
-            defer { claimingTaskIDs.remove(node.id) }
+            defer { accountsClaimingSingle.remove(acc.id) }
             if let coordinator = multiWatcher, guarding {
                 let handled = await coordinator.claimSingleTask(
                     accountID: acc.id,
@@ -885,7 +905,8 @@ final class Workspace {
                 )
                 if handled {
                     let snap = await coordinator.snapshot(includeWorkers: false)
-                    if let accSnap = snap.accounts.first(where: { $0.accountID == acc.id }) {
+                    if currentRoomScopeKey == scopeKey, accounts.contains(where: { $0.id == acc.id }),
+                       let accSnap = snap.accounts.first(where: { $0.accountID == acc.id }) {
                         var sync = accountSync[acc.id, default: AccountSync()]
                         sync.applyTasks(accSnap.allTasks, focused: accSnap.focusedGroup, scopeKey: scopeKey)
                         sync.lastSync = accSnap.lastTaskSync ?? sync.lastSync
@@ -897,6 +918,7 @@ final class Workspace {
 
             do {
                 let cookies = try await CredentialStore.shared.load(acc.id)
+                guard accounts.contains(where: { $0.id == acc.id }), !accountsBeingRemoved.contains(acc.id) else { return }
                 let header = SessionCookie.header(cookies)
                 guard !header.isEmpty else { throw BiliError.signedOut }
                 let watcher = LiveWatcher(options: WatchOptions(
@@ -911,12 +933,13 @@ final class Workspace {
                 ))
                 await watcher.claimSingleTask(taskID: node.id, isActivityTask: node.isActivityTask)
                 let snap = await watcher.snapshot(includeWorkers: false)
-                var sync = accountSync[acc.id, default: AccountSync()]
-                if !snap.allTasks.isEmpty {
+                if !snap.allTasks.isEmpty, currentRoomScopeKey == scopeKey,
+                   accounts.contains(where: { $0.id == acc.id }) {
+                    var sync = accountSync[acc.id, default: AccountSync()]
                     sync.applyTasks(snap.allTasks, focused: snap.focusedGroup, scopeKey: scopeKey)
                     sync.lastSync = snap.lastTaskSync ?? Date()
+                    accountSync[acc.id] = sync
                 }
-                accountSync[acc.id] = sync
                 for ev in await watcher.drainEvents() {
                     log(ev.category, "[\(acc.displayName)] \(ev.message)")
                     if ev.notify { notify("[\(acc.displayName)] \(ev.message)", level: ev.level) }
@@ -1063,6 +1086,19 @@ final class Workspace {
         refreshTask?.cancel()
         refreshing = false
         refresh()
+    }
+
+    func saveActivityConfiguration(activity: String, tasks: String) -> Bool {
+        guard !guarding else {
+            message = "停止挂宝后即可修改活动或任务 ID"
+            return false
+        }
+        let url = activity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard url.isEmpty || Bilibili.officialURL(url) != nil else { return false }
+        activityInput = url
+        taskInput = tasks.trimmingCharacters(in: .whitespacesAndNewlines)
+        if roomID != nil { rediscover() }
+        return true
     }
 
     // MARK: - Optional Player & Activity Sheet

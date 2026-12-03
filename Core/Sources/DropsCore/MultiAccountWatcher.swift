@@ -28,7 +28,7 @@ public struct AccountLogEvent: Sendable, Equatable {
 /// Coordinates multiple `LiveWatcher` instances across deduplicated Bilibili accounts.
 public actor MultiAccountWatcher {
     private var children: [(accountID: Int64, accountName: String, watchThreads: Int, watcher: LiveWatcher)] = []
-    private let staggerSeconds: TimeInterval
+    private let claimStaggerSeconds: TimeInterval
     private let sleepFn: LiveWatcher.Sleeper
     private var stopRequested = false
     private var runningState = false
@@ -38,6 +38,7 @@ public actor MultiAccountWatcher {
     private var coordinatorEvents: [AccountLogEvent] = []
     private var totalTargetRoutes = 0
 
+    /// `staggerSeconds` is the interval between accounts in a batch claim.
     public init(
         optionsList: [WatchOptions],
         staggerSeconds: TimeInterval = 2.0,
@@ -48,7 +49,7 @@ public actor MultiAccountWatcher {
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
     ) {
-        self.staggerSeconds = staggerSeconds
+        self.claimStaggerSeconds = staggerSeconds
         self.sleepFn = sleep
 
         var identityOwner: [String: String] = [:]
@@ -77,18 +78,15 @@ public actor MultiAccountWatcher {
         runningState = true
         startCompleted = false
         startTask = Task { [weak self] in
-            await self?.runStaggeredStart()
+            await self?.startAccounts()
         }
     }
 
-    private func runStaggeredStart() async {
+    private func startAccounts() async {
         defer { startCompleted = true }
-        let localChildren = children
-        for (index, item) in localChildren.enumerated() {
-            if index > 0 && staggerSeconds > 0 {
-                try? await sleepFn(staggerSeconds)
-            }
-            if stopRequested || Task.isCancelled || !containsAccount(item.accountID) { return }
+        for item in children {
+            if stopRequested || Task.isCancelled { return }
+            guard containsAccount(item.accountID) else { continue }
             await item.watcher.start()
         }
     }
@@ -185,10 +183,11 @@ public actor MultiAccountWatcher {
         defer { claimTask = nil }
         for (index, item) in children.enumerated() {
             if stopRequested || Task.isCancelled { return }
-            if index > 0 && staggerSeconds > 0 {
-                try? await sleepFn(staggerSeconds)
+            if index > 0 && claimStaggerSeconds > 0 {
+                try? await sleepFn(claimStaggerSeconds)
                 if stopRequested || Task.isCancelled { return }
             }
+            guard containsAccount(item.accountID) else { continue }
             await item.watcher.claimCompletedTasks()
         }
     }

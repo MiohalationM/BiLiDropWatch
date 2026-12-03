@@ -215,7 +215,6 @@ public actor LiveWatcher {
     private var generalClaimSuppressed = false
     private var autoClaimHasPendingTasks: Bool?
     private var autoClaimWaitNoticeShown = false
-    private var claiming = false
     private var lastClaimSummary: String?
     private var issue: String?
 
@@ -269,7 +268,7 @@ public actor LiveWatcher {
         if startedAt != nil && stoppedAt == nil {
             stoppedAt = Date()
         }
-        stoppingTasks = [mainTask, taskMonitorTask, claimTask].compactMap { $0 } + watchTasks
+        stoppingTasks += [mainTask, taskMonitorTask].compactMap { $0 } + watchTasks
         mainTask?.cancel()
         mainTask = nil
         for task in watchTasks { task.cancel() }
@@ -277,9 +276,7 @@ public actor LiveWatcher {
         taskMonitorTask?.cancel()
         taskMonitorTask = nil
         claimTask?.cancel()
-        claimTask = nil
         runningState = false
-        claiming = false
         emit("挂宝", "正在停止挂宝")
     }
 
@@ -328,17 +325,15 @@ public actor LiveWatcher {
     }
 
     public func claimCompletedTasks() {
-        startClaimTask(logIfRunning: true)
+        startClaimTask(.batch, logIfRunning: true)
     }
 
     public func claimSingleTask(taskID: String, isActivityTask: Bool? = nil) async {
-        guard !claiming else {
-            emit("领奖", "正在领奖，请稍候")
-            return
-        }
-        claiming = true
-        defer { claiming = false }
+        let task = startClaimTask(.single(id: taskID, isActivity: isActivityTask), logIfRunning: true)
+        await task?.value
+    }
 
+    private func runSingleClaim(taskID: String, isActivityTask: Bool?) async {
         let client = clientFactory(options.cookie, false)
         defer { Task { await client.close() } }
 
@@ -350,6 +345,7 @@ public actor LiveWatcher {
                 lastUpID = upID
             }
         }
+        guard !stopRequested, !Task.isCancelled else { return }
         guard let upID, upID > 0 else {
             emit("领奖", "缺少主播 UID，暂时无法领取")
             return
@@ -370,12 +366,15 @@ public actor LiveWatcher {
             lastClaimSummary = msg
             emit("领奖", msg, notify: !wasAlready)
         } catch {
+            guard !stopRequested, !Task.isCancelled else { return }
             let msg = "领取失败：\(label)：\(friendlyError(error))"
             lastClaimSummary = msg
             emit("领奖", msg, level: "warning", notify: true)
         }
 
-        _ = await checkActivityTaskProgress(client: client, announceClaimable: false)
+        if !stopRequested, !Task.isCancelled {
+            _ = await checkActivityTaskProgress(client: client, announceClaimable: false)
+        }
     }
 
     public func refreshProgressOnce() async {
@@ -490,7 +489,7 @@ public actor LiveWatcher {
             focusedGroup: focusedGroup,
             lastTaskSync: lastTaskSync,
             taskMonitorDegraded: taskMonitorDegraded,
-            claiming: claiming,
+            claiming: claimTask != nil,
             lastClaimSummary: lastClaimSummary,
             loginExpired: loginExpired,
             issue: issue
@@ -1024,21 +1023,40 @@ public actor LiveWatcher {
         return max(0.0, delta / (elapsed / 60.0))
     }
 
-    // MARK: - Serialized Batch Claiming
+    // MARK: - Reward Claiming
 
-    private func startAutoClaimIfNeeded() {
-        startClaimTask(logIfRunning: false)
+    private enum ClaimRequest {
+        case batch
+        case single(id: String, isActivity: Bool?)
     }
 
-    private func startClaimTask(logIfRunning: Bool) {
-        if claimTask != nil {
+    private func startAutoClaimIfNeeded() {
+        startClaimTask(.batch, logIfRunning: false)
+    }
+
+    @discardableResult
+    private func startClaimTask(_ request: ClaimRequest, logIfRunning: Bool) -> Task<Void, Never>? {
+        guard !stopRequested, !Task.isCancelled else { return nil }
+        guard claimTask == nil else {
             if logIfRunning { emit("领奖", "正在领奖，请稍候") }
-            return
+            return nil
         }
-        claiming = true
-        claimTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
-            await self.runBatchClaim()
+            await self.runClaim(request)
+        }
+        claimTask = task
+        return task
+    }
+
+    private func runClaim(_ request: ClaimRequest) async {
+        defer { claimTask = nil }
+        guard !stopRequested, !Task.isCancelled else { return }
+        switch request {
+        case .batch:
+            await runBatchClaim()
+        case let .single(id, isActivity):
+            await runSingleClaim(taskID: id, isActivityTask: isActivity)
         }
     }
 
@@ -1047,11 +1065,6 @@ public actor LiveWatcher {
     }
 
     private func runBatchClaim() async {
-        defer {
-            claiming = false
-            claimTask = nil
-        }
-
         let client = clientFactory(options.cookie, false)
         defer { Task { await client.close() } }
 
@@ -1068,6 +1081,7 @@ public actor LiveWatcher {
             return
         }
 
+        guard !stopRequested, !Task.isCancelled else { return }
         let progressAvailable = await refreshClaimableTasks(client: client, upID: upID, announceClaimable: false, logRefresh: true)
         var attempted = Set<String>()
         var generalAttempted = false

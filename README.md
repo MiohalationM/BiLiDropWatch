@@ -22,19 +22,12 @@
 
 ![挂宝主界面](Assets/Screenshots/dashboard.png)
 
-<details>
-<summary>查看完整奖励进度</summary>
-
-![掉宝奖励与场次进度](Assets/Screenshots/rewards.png)
-
-</details>
-
 ## 功能
 
 - **菜单栏后台挂机**：挂宝期间会自动防止电脑休眠；关闭主窗口不会中断，随时可以在顶部菜单栏看进度、领奖或停止。
 - **自动领奖，领完就停**：支持开启全部达标后自动依次领取奖励，也可以在领完当前场次全部奖励后自动断开节省电量。
-- **多账号一起挂**：应用内直接扫码登录 B 站（也支持粘贴导入 Cookie），账号信息保存在 macOS 钥匙串里，勾选即可多个账号同时挂。
-- **自定义加速路数**：支持 **1–1000 路**并发，兼容开播前提前挂机等待、断网自动重连和账号过期提醒；当场活动可按日期标签切换查看。
+- **单账号或多账号挂宝**：应用内可扫码登录 B 站，也可导入 Cookie，登录凭据保存在 macOS 钥匙串里。一个账号可以直接开始，多个账号可在「账号」页勾选后一起挂宝。
+- **自定义加速路数**：每个参与账号使用设定的 **1–1000 路**并发。比如 2 个账号各挂 50 路，总计 100 路。支持开播前等待、断网重连和登录过期提醒，奖励可按场次查看。
 - **原生 Mac 体验**：Swift / SwiftUI 原生开发，支持浅色与深色模式，在 macOS 26+ 自动适配 Liquid Glass 工具栏，并内置 GitHub 新版本检查。
 
 ## 系统要求
@@ -47,10 +40,7 @@
 ### 下载安装包
 
 1. 前往 [Releases](https://github.com/MiohalationM/BiLiDropWatch/releases) 下载 `.dmg`，打开后将 `BiLiDropWatch.app` 拖进「应用程序」文件夹。
-2. 个人开源构建未购买苹果公证，首次打开如提示“无法验证开发者”，在终端运行一次即可：
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/BiLiDropWatch.app
-   ```
+2. 打开 BiLiDropWatch。如果 macOS 提示无法验证开发者，确认安装包来自上面的发布页，再前往「系统设置」→「隐私与安全性」，为 BiLiDropWatch 选择「仍要打开」。[Apple 安装说明](https://support.apple.com/en-us/102445)
 
 ### 自己编译
 

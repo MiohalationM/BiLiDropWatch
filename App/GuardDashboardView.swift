@@ -21,9 +21,6 @@ struct GuardDashboardView: View {
             .padding(.horizontal, 22)
             .padding(.top, 14)
             .padding(.bottom, 28)
-            .background(alignment: .topLeading) {
-                ScrollEdgeBounce().frame(width: 0, height: 0)
-            }
         }
         .onAppear {
             roomDraft = model.roomInput
@@ -652,6 +649,8 @@ struct GuardDashboardView: View {
                         Button("手动指定活动页或任务 ID…") {
                             manualActivitySheetPresented = true
                         }
+                        .disabled(model.guarding)
+                        .help("停止挂宝后可修改活动或任务 ID")
                         Divider()
                         Toggle("掉宝完成系统通知", isOn: Binding(
                             get: { model.localNotifications },
@@ -715,7 +714,7 @@ struct GuardDashboardView: View {
                             .dashboardActionButton(prominent: true, tint: .accentColor)
                             .controlSize(.small)
                         }
-                        if model.account != nil && !model.refreshing {
+                        if model.account != nil && !model.refreshing && !model.guarding {
                             Button("手动指定活动页链接或任务 ID…") { manualActivitySheetPresented = true }
                                 .buttonStyle(.link)
                                 .font(.callout)
@@ -728,7 +727,7 @@ struct GuardDashboardView: View {
                     ForEach(tasks) { node in
                         LootRewardTile(
                             node: node,
-                            isClaiming: model.claimingTaskIDs.contains(node.id) || model.oneShotClaiming,
+                            isClaiming: model.isSelectedAccountClaiming,
                             onClaim: { model.claimSingleReward(node) }
                         )
                     }
@@ -1717,6 +1716,11 @@ private struct ManualActivitySheet: View {
     @State private var activityDraft = ""
     @State private var taskDraft = ""
 
+    private var activityLinkIsValid: Bool {
+        let link = activityDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return link.isEmpty || Bilibili.officialURL(link) != nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("手动指定活动与任务")
@@ -1734,8 +1738,7 @@ private struct ManualActivitySheet: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(saveAndRediscover)
 
-                if !activityDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   Bilibili.officialURL(activityDraft) == nil {
+                if !activityLinkIsValid {
                     Text("请输入有效的 HTTPS 官方 B 站活动页链接。")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -1767,6 +1770,7 @@ private struct ManualActivitySheet: View {
                 Button("保存并识别", action: saveAndRediscover)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(model.guarding || !activityLinkIsValid)
             }
             .padding(.top, 4)
         }
@@ -1779,11 +1783,8 @@ private struct ManualActivitySheet: View {
     }
 
     private func saveAndRediscover() {
-        model.activityInput = activityDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        model.taskInput = taskDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if model.roomID != nil {
-            model.rediscover()
+        if model.saveActivityConfiguration(activity: activityDraft, tasks: taskDraft) {
+            dismiss()
         }
-        dismiss()
     }
 }

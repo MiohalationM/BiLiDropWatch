@@ -206,6 +206,7 @@ private actor MockWatchBackend {
     var activityNodes: [ActivityTaskNode] = []
     var userNodes: [ActivityTaskNode] = []
     var claimErrors: [String: BilibiliAPIError] = [:]
+    var claimGate: TestGate?
     var claimedIDs: [String] = []
     var unlockAfterClaim: [ActivityTaskNode]?
     var closedCount = 0
@@ -219,6 +220,7 @@ private actor MockWatchBackend {
     func setActivityNodes(_ nodes: [ActivityTaskNode]) { activityNodes = nodes }
     func setUserNodes(_ nodes: [ActivityTaskNode]) { userNodes = nodes }
     func setClaimError(_ err: BilibiliAPIError?, for id: String) { claimErrors[id] = err }
+    func setClaimGate(_ gate: TestGate) { claimGate = gate }
     func setUnlockAfterClaim(_ nodes: [ActivityTaskNode]?) { unlockAfterClaim = nodes }
     func incrementClosed() { closedCount += 1 }
 }
@@ -313,6 +315,7 @@ private final class MockBilibiliClient: BilibiliWatchClient, @unchecked Sendable
 
     func claimActivityMissionReward(taskID: String) async throws {
         await backend.record("\(routeTag):claimActivity:\(taskID)")
+        if routeTag == "paused-claim", let gate = await backend.claimGate { await gate.wait() }
         if let err = await backend.claimErrors[taskID] {
             await backend.setClaimError(nil, for: taskID)
             throw err
@@ -345,6 +348,30 @@ private final class MockBilibiliClient: BilibiliWatchClient, @unchecked Sendable
 
     func close() async {
         await backend.incrementClosed()
+    }
+}
+
+private actor TestGate {
+    private var entered = false
+    private var released = false
+    private var worker: CheckedContinuation<Void, Never>?
+    private var observer: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        entered = true
+        observer?.resume()
+        observer = nil
+        if !released { await withCheckedContinuation { worker = $0 } }
+    }
+
+    func waitUntilEntered() async {
+        if !entered { await withCheckedContinuation { observer = $0 } }
+    }
+
+    func release() {
+        released = true
+        worker?.resume()
+        worker = nil
     }
 }
 
@@ -932,6 +959,117 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     let emptySnap = await coord.snapshot(includeWorkers: false)
     #expect(emptySnap.running == false)
     #expect(emptySnap.accounts.isEmpty)
+}
+
+@Test(arguments: [1, 3])
+func accountsStartWithoutWaitingForTheBatchClaimInterval(count: Int) async {
+    let waits = LockCounter()
+    let claimInterval = 1.25
+    let coordinator = MultiAccountWatcher(
+        optionsList: (1...count).map { id in
+            WatchOptions(accountID: Int64(id), accountName: "Account \(id)",
+                         cookie: "SESSDATA=s; DedeUserID=\(id)", roomID: "23612045", autoClaim: false)
+        },
+        staggerSeconds: claimInterval,
+        timing: fastTiming(),
+        clientFactory: { _, _ in MockBilibiliClient(backend: MockWatchBackend()) },
+        sleep: { seconds in
+            if seconds == claimInterval { _ = waits.next() }
+            else { try await Task.sleep(for: .seconds(20)) }
+        }
+    )
+
+    await coordinator.start()
+    await coordinator.awaitStartForTest()
+
+    let snapshot = await coordinator.snapshot(includeWorkers: false)
+    #expect(snapshot.accounts.count == count)
+    #expect(snapshot.accounts.allSatisfy { $0.running })
+    #expect(waits.current() == 0)
+    _ = await coordinator.stop()
+}
+
+@Test(arguments: [true, false])
+func singleAndBatchClaimsShareOneSlotPerAccount(singleFirst: Bool) async {
+    let backend = MockWatchBackend()
+    let gate = TestGate()
+    let clients = LockCounter()
+    await backend.setClaimGate(gate)
+    await backend.setActivityNodes([
+        ActivityTaskNode(id: "tier", parentTaskID: "parent", taskName: "观看直播", awardName: "奖品",
+                         current: 60, target: 30, taskStatus: 2, groupLabel: "DAY1")
+    ])
+    let watcher = LiveWatcher(
+        options: WatchOptions(accountID: 1, accountName: "Test", cookie: "SESSDATA=s; DedeUserID=1; bili_jct=c",
+                              roomID: "23612045", autoClaim: false),
+        timing: fastTiming(),
+        clientFactory: { _, _ in
+            MockBilibiliClient(backend: backend, routeTag: clients.next() == 1 ? "paused-claim" : "overlapping-claim")
+        }
+    )
+
+    let single: Task<Void, Never>?
+    if singleFirst {
+        single = Task { await watcher.claimSingleTask(taskID: "tier", isActivityTask: true) }
+    } else {
+        single = nil
+        await watcher.claimCompletedTasks()
+    }
+    await gate.waitUntilEntered()
+    if singleFirst {
+        await watcher.claimCompletedTasks()
+    } else {
+        await watcher.claimSingleTask(taskID: "tier", isActivityTask: true)
+    }
+    let events = await watcher.drainEvents()
+    #expect(events.contains { $0.message == "正在领奖，请稍候" })
+    await gate.release()
+    await single?.value
+    await watcher.awaitClaimForTest()
+
+    let submissions = await backend.calls.filter { $0.hasSuffix(":claimActivity:tier") }
+    #expect(submissions == ["paused-claim:claimActivity:tier"])
+    #expect(await watcher.snapshot(includeWorkers: false).claiming == false)
+}
+
+@Test func oneAccountClaimingDoesNotBlockTheSameRewardForAnotherAccount() async {
+    let firstBackend = MockWatchBackend()
+    let secondBackend = MockWatchBackend()
+    let gate = TestGate()
+    await firstBackend.setClaimGate(gate)
+    let coordinator = MultiAccountWatcher(
+        optionsList: (1...2).map { id in
+            WatchOptions(accountID: Int64(id), accountName: "Account \(id)",
+                         cookie: "SESSDATA=s; DedeUserID=\(id); bili_jct=c", roomID: "23612045", autoClaim: false)
+        },
+        clientFactory: { cookie, _ in
+            if cookie.contains("DedeUserID=1") {
+                return MockBilibiliClient(backend: firstBackend, routeTag: "paused-claim")
+            }
+            return MockBilibiliClient(backend: secondBackend)
+        }
+    )
+
+    let first = Task { await coordinator.claimSingleTask(accountID: 1, taskID: "tier", isActivityTask: true) }
+    await gate.waitUntilEntered()
+    let secondHandled = await coordinator.claimSingleTask(accountID: 2, taskID: "tier", isActivityTask: true)
+    #expect(secondHandled)
+    #expect(await secondBackend.calls.contains("main:claimActivity:tier"))
+    await gate.release()
+    #expect(await first.value)
+}
+
+@Test func activityDiscoveryRejectsUnofficialURLsBeforeSendingCookies() async {
+    let client = LiveBilibiliClient(cookieHeader: "SESSDATA=fixture")
+    for address in ["https://example.invalid/activity", "http://www.bilibili.com/activity"] {
+        do {
+            _ = try await client.discoverLiveActivityTasks(roomID: "23612045", activityURL: URL(string: address))
+            Issue.record("Expected the activity URL to be rejected")
+        } catch {
+            #expect(error as? BilibiliAPIError == .invalidResponse("活动页须使用 HTTPS 的 B 站链接"))
+        }
+    }
+    await client.close()
 }
 
 @Test func liveWatcherDefersRouteClientCreationWhileRoomIsOffline() async throws {
