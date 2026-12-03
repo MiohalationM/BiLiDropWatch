@@ -35,7 +35,7 @@
 
 ### 下载安装包
 
-1. 前往 [Releases](https://github.com/MiohalationM/BiLiDropWatch/releases) 下载压缩包，解压后将 `BiLiDropWatch.app` 拖进 `/Applications`。
+1. 前往 [Releases](https://github.com/MiohalationM/BiLiDropWatch/releases) 下载 `.dmg`，打开后将 `BiLiDropWatch.app` 拖进「应用程序」文件夹。
 2. 个人开源构建未购买苹果公证，首次打开如提示“无法验证开发者”，在终端运行一次即可：
    ```sh
    xattr -dr com.apple.quarantine /Applications/BiLiDropWatch.app
