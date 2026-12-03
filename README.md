@@ -5,7 +5,7 @@
 <h1 align="center">BiLiDropWatch</h1>
 
 <p align="center">
-  面向 <strong>Apple Silicon Mac</strong> 的原生 Swift 6 / SwiftUI 哔哩哔哩直播掉宝助手
+  面向 <strong>Apple Silicon Mac</strong> 的原生哔哩哔哩直播掉宝工具
 </p>
 
 <p align="center">
@@ -16,57 +16,58 @@
 
 ---
 
-## 核心特性
+不用一直开着浏览器挂直播。扫码登录、选好房间、点一下「开始挂宝」，关掉窗口放着就行——时间够了自己领奖，领完自己停。
 
-- **原生 macOS 界面与 Liquid Glass 适配**：针对 macOS 14+ 优化，在 macOS 26+ 自动启用原生 Liquid Glass 工具栏与滚动边缘柔化效果；采用原生 AppKit 滚动视图与三层 Bento 视觉层级，支持自适应浅色/深色模式与菜单栏常驻弹窗。
-- **防休眠保活与后台挂宝**：挂宝期间自动申请系统防休眠与防 App Nap 令牌，关闭主窗口后仍可在菜单栏实时查看进度、领奖或停止。
-- **多账号并行与钥匙串加密存储**：内置扫码登录提取 Cookie（支持手动导入 Cookie），使用 macOS Keychain 安全隔离存储；支持一键勾选多账号并行挂宝（按 UID 自动去重）与 `SESSDATA / bili_jct / DedeUserID` 权限预检。
-- **可调并发与稳健心跳协议**：支持 **1–1000 路**自定义并发与错峰建连（兼容房间未开播等待、掉线重连、全部过期干净退出），并可设置**自动领奖**与**全部领完后自动停止**。
-- **场次自适应与单卡/批量领奖**：按有效统计窗口自动聚焦当前场次并支持切换历史/后续日期标签，同时兼容「重新识别」与手动指定官方活动页 / 任务 ID 兜底。
-- **内置版本检查**：可通过应用菜单 **BiLiDropWatch → 检查更新…** 或右上角帮助菜单直接查询 GitHub Releases 最新版本。
+## 功能
+
+- **菜单栏后台挂机**：挂宝期间会自动防止电脑休眠；关闭主窗口不会中断，随时可以在顶部菜单栏看进度、领奖或停止。
+- **自动领奖，领完就停**：支持开启全部达标后自动依次领取奖励，也可以在领完当前场次全部奖励后自动断开节省电量。
+- **多账号一起挂**：应用内直接扫码登录 B 站（也支持粘贴导入 Cookie），账号信息保存在 macOS 钥匙串里，勾选即可多个账号同时挂。
+- **自定义加速路数**：支持 **1–1000 路**并发，兼容开播前提前挂机等待、断网自动重连和账号过期提醒；当场活动可按日期标签切换查看。
+- **原生 Mac 体验**：Swift / SwiftUI 原生开发，支持浅色与深色模式，在 macOS 26+ 自动适配 Liquid Glass 工具栏，并内置 GitHub 新版本检查。
 
 ## 系统要求
 
-- **硬件**：搭载 Apple Silicon（M 系列芯片）的 Mac（仅构建 `arm64`）
-- **系统**：macOS 14.0 Sonoma 或更高版本（在 macOS 26+ 自动适配 Liquid Glass 外观）
+- 搭载 Apple Silicon（M 系列芯片）的 Mac（仅支持 `arm64`）
+- macOS 14.0 Sonoma 或更高版本
 
-## 安装与使用
+## 安装
 
-### 方式一：下载 GitHub Releases 预编译包
+### 下载安装包
 
-1. 前往 [Releases](https://github.com/MiohalationM/BiLiDropWatch/releases) 下载最新版压缩包并将 `BiLiDropWatch.app` 拖入 `/Applications`。
-2. 开源个人构建未经过付费 Apple Developer ID 公证，首次打开若系统提示“无法验证开发者”，请在终端执行一次后重新打开：
+1. 前往 [Releases](https://github.com/MiohalationM/BiLiDropWatch/releases) 下载压缩包，解压后将 `BiLiDropWatch.app` 拖进 `/Applications`。
+2. 个人开源构建未购买苹果公证，首次打开如提示“无法验证开发者”，在终端运行一次即可：
    ```sh
    xattr -dr com.apple.quarantine /Applications/BiLiDropWatch.app
    ```
 
-### 方式二：从源码本地构建
+### 自己编译
 
 需要安装 **Xcode** 与 **XcodeGen**（`brew install xcodegen`）：
 
 ```sh
-# 1. 有本机 Apple Development 证书时（推荐，可跨版本保留钥匙串登录态）
-./scripts/build-local.sh
-
-# 2. 无开发者证书时使用 ad-hoc 签名构建
+# 无苹果开发者证书时直接本地编译（ad-hoc 签名）
 ./scripts/build-local.sh --adhoc
 
-# 启动编译产物
+# 若你本机有 Apple Development 证书（可跨更新保留钥匙串登录态）
+./scripts/build-local.sh
+
+# 打开编译好的应用
 open DerivedData/Build/Products/Release/BiLiDropWatch.app
 ```
 
-运行核心库单元测试：
+运行测试：
 
 ```sh
 swift test --package-path Core
 ```
 
-## 开源声明与免责声明
+## 说明
 
-- 本项目为开源非官方辅助工具，仅供技术学习与个人日常便利使用，与哔哩哔哩（Bilibili）及暴雪娱乐（Blizzard Entertainment）无任何关联。
-- 请合理设置并发路数并遵守平台相关规则，使用本软件产生的一切后果由使用者自行承担。
+- 本软件为个人编写的开源小工具，与哔哩哔哩（Bilibili）及暴雪娱乐（Blizzard Entertainment）没有任何关联。
+- 请合理设置路数并遵守平台规则，使用本软件产生的一切后果由使用者自行承担。
 
-## License
+## 开源协议
 
 Copyright © 2026 **Miohalation**  
-基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。
+基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源。

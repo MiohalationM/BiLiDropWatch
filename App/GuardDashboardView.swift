@@ -490,7 +490,7 @@ struct GuardDashboardView: View {
                 }
 
                 if model.watchThreads > 100 {
-                    Text("超过 100 路将自动提速建连，请留意本机内存与风控")
+                    Text("路数超过 100 会加快连接速度，请注意本机内存占用")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
