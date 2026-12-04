@@ -16,6 +16,7 @@ public struct ActivityTaskNode: Sendable, Equatable, Identifiable {
     public var groupIndex: Int?
     public var activeStart: TimeInterval?
     public var activeEnd: TimeInterval?
+    public var usesCalendarSchedule = false
     public var isActivityTask: Bool
     public var rawClaimable: Bool?
     public var rawReceived: Bool?
@@ -155,6 +156,10 @@ public struct FocusedTaskGroup: Sendable, Equatable {
     public let hiddenCount: Int
     public let headerText: String
     public let allReceived: Bool
+
+    public var hasReportedProgress: Bool {
+        nodes.contains { $0.current != nil || $0.isReceived || $0.isClaimable }
+    }
 }
 
 public struct TaskStageGroup: Sendable, Equatable, Identifiable {
@@ -189,6 +194,12 @@ public struct TaskStageGroup: Sendable, Equatable, Identifiable {
 
 public enum ActivityParser: Sendable {
     public static let bilibiliTimeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+
+    public static func bilibiliDay(containing date: Date) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = bilibiliTimeZone
+        return calendar.startOfDay(for: date)
+    }
 
     private static let watchTaskNameHints = [
         "观看", "直播", "直播间", "观赛", "收看直播", "live", "stream",
@@ -286,6 +297,16 @@ public enum ActivityParser: Sendable {
         }
 
         guard !tasks.isEmpty else { return nil }
+        let windows = calendarStageWindows(
+            in: html, labels: Set(tasks.map(\.groupLabel)), nowTimestamp: serverTime ?? Date().timeIntervalSince1970
+        )
+        let explicitLabels = Set(tasks.filter { $0.activeStart != nil && $0.activeEnd != nil }.map(\.groupLabel))
+        for index in tasks.indices where !explicitLabels.contains(tasks[index].groupLabel) {
+            guard let window = windows[tasks[index].groupLabel] else { continue }
+            tasks[index].activeStart = window.start
+            tasks[index].activeEnd = window.end
+            tasks[index].usesCalendarSchedule = true
+        }
         return ActivityDiscoveryResult(
             tasks: tasks,
             trackingTaskIDs: trackingTaskIDs,
@@ -393,7 +414,9 @@ public enum ActivityParser: Sendable {
             var copy = node
             let meta = metadataByID[node.id] ?? node.parentTaskID.flatMap { metadataByID[$0] }
             guard let meta else { return copy }
-            if copy.groupLabel.isEmpty, !meta.groupLabel.isEmpty { copy.groupLabel = meta.groupLabel }
+            if (copy.groupLabel.isEmpty || meta.usesCalendarSchedule), !meta.groupLabel.isEmpty {
+                copy.groupLabel = meta.groupLabel
+            }
             if copy.groupIndex == nil { copy.groupIndex = meta.groupIndex }
             if copy.awardName.isEmpty, !meta.awardName.isEmpty { copy.awardName = meta.awardName }
             if copy.awardImageURL == nil { copy.awardImageURL = meta.awardImageURL }
@@ -403,8 +426,31 @@ public enum ActivityParser: Sendable {
             }
             if copy.activeStart == nil { copy.activeStart = meta.activeStart }
             if copy.activeEnd == nil { copy.activeEnd = meta.activeEnd }
+            copy.usesCalendarSchedule = meta.usesCalendarSchedule
             return copy
         }
+    }
+
+    /// Join scheduled rewards to the progress response without inventing progress for missing rows.
+    public static func activityProgressNodes(
+        _ nodes: [ActivityTaskNode], metadataByID: [String: ActivityTaskNode]
+    ) -> [ActivityTaskNode] {
+        let enriched = enrichNodes(nodes, with: metadataByID)
+        let returnedIDs = Set(enriched.map(\.id))
+        let returnedTrackingIDs = Set(enriched.map(\.trackingID))
+        let pending = metadataByID.compactMap { id, metadata -> ActivityTaskNode? in
+            guard id == metadata.id, metadata.activeStart != nil, metadata.activeEnd != nil,
+                  !returnedIDs.contains(id), !returnedIDs.contains(metadata.trackingID),
+                  id != metadata.trackingID || !returnedTrackingIDs.contains(id) else { return nil }
+            var node = metadata
+            node.current = nil
+            node.taskStatus = nil
+            node.rawClaimable = nil
+            node.rawReceived = nil
+            node.rawUnclaimable = nil
+            return node
+        }
+        return enriched + pending.sorted(by: sortPredicate)
     }
 
     /// Filter out internal daily clock/counter widgets so only real reward drops appear.
@@ -415,7 +461,8 @@ public enum ActivityParser: Sendable {
     /// Focus on the single active / current-day task group (merging multi-group same-day tasks).
     public static func focusTaskNodes(
         _ rawNodes: [ActivityTaskNode],
-        nowTimestamp: TimeInterval = Date().timeIntervalSince1970
+        nowTimestamp: TimeInterval = Date().timeIntervalSince1970,
+        manualStageLabel: String? = nil
     ) -> FocusedTaskGroup {
         let candidates = rewardNodes(from: rawNodes)
         let sorted = candidates.sorted(by: sortPredicate)
@@ -493,6 +540,10 @@ public enum ActivityParser: Sendable {
             }
         }
 
+        if chosenKey == nil, let manualStageLabel {
+            chosenKey = grouped.keys.sorted().first { $0.label == manualStageLabel }
+        }
+
         // Priority 3: Today's date label in UTC+8
         if chosenKey == nil {
             var cal = Calendar(identifier: .gregorian)
@@ -558,16 +609,17 @@ public enum ActivityParser: Sendable {
     /// Organize reward drops into ordered stage tabs (e.g. `DAY1-2`, `DAY3`, `DAY4`, `DAY5`).
     public static func stageGroups(
         from rawNodes: [ActivityTaskNode],
-        nowTimestamp: TimeInterval = Date().timeIntervalSince1970
+        nowTimestamp: TimeInterval = Date().timeIntervalSince1970,
+        focusedGroupLabel: String? = nil
     ) -> [TaskStageGroup] {
         let candidates = rewardNodes(from: rawNodes)
         guard !candidates.isEmpty else { return [] }
 
-        let focused = focusTaskNodes(candidates, nowTimestamp: nowTimestamp)
+        let focusedLabel = focusedGroupLabel ?? focusTaskNodes(candidates, nowTimestamp: nowTimestamp).groupLabel
         var byLabel: [String: [ActivityTaskNode]] = [:]
         for node in candidates {
             let label = node.groupLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = label.isEmpty ? (focused.groupLabel.isEmpty ? "全部奖励" : focused.groupLabel) : label
+            let key = label.isEmpty ? (focusedLabel.isEmpty ? "全部奖励" : focusedLabel) : label
             byLabel[key, default: []].append(node)
         }
 
@@ -580,7 +632,7 @@ public enum ActivityParser: Sendable {
                 label: label,
                 sortIndex: minIndex,
                 nodes: sortedNodes,
-                isFocused: label == focused.groupLabel || (focused.groupLabel.isEmpty && byLabel.count == 1),
+                isFocused: label == focusedLabel || (focusedLabel.isEmpty && byLabel.count == 1),
                 activeStart: minStart,
                 activeEnd: maxEnd
             )
@@ -680,6 +732,62 @@ public enum ActivityParser: Sendable {
     }
 
     // MARK: - Private Helpers
+
+    private static func calendarStageWindows(
+        in html: String, labels: Set<String>, nowTimestamp: TimeInterval
+    ) -> [String: (start: TimeInterval, end: TimeInterval)] {
+        let pattern = #"本次活动时间(?:为|\s*[:：])\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[-~～—–至]\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [:] }
+        let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        let dates = Set(matches.map { match in
+            (1...6).map { index in Range(match.range(at: index), in: html).flatMap { Int(html[$0]) } }
+        })
+        guard dates.count == 1, let parts = dates.first,
+              let startMonth = parts[1], let startDay = parts[2],
+              let endMonth = parts[4], let endDay = parts[5] else { return [:] }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = bilibiliTimeZone
+        let now = Date(timeIntervalSince1970: nowTimestamp)
+        let currentYear = calendar.component(.year, from: now)
+        let yearOffset = (endMonth, endDay) < (startMonth, startDay) ? 1 : 0
+        let explicitStartYear = parts[0] ?? parts[3].map { $0 - yearOffset }
+        let possibleYears = explicitStartYear.map { [$0] } ?? [currentYear - 1, currentYear, currentYear + 1]
+        func date(_ year: Int, _ month: Int, _ day: Int) -> Date? {
+            let components = DateComponents(year: year, month: month, day: day)
+            guard let value = calendar.date(from: components),
+                  calendar.dateComponents([.year, .month, .day], from: value) == components else { return nil }
+            return value
+        }
+        let periods = possibleYears.compactMap { year -> (start: Date, end: Date)? in
+            guard let start = date(year, startMonth, startDay),
+                  let end = date(parts[3] ?? year + yearOffset, endMonth, endDay), end >= start else { return nil }
+            return (start, end)
+        }
+        func distance(to period: (start: Date, end: Date)) -> TimeInterval {
+            max(period.start.timeIntervalSince(now), now.timeIntervalSince(period.end), 0)
+        }
+        guard let period = periods.min(by: { distance(to: $0) < distance(to: $1) }),
+              let dayDistance = calendar.dateComponents([.day], from: period.start, to: period.end).day,
+              (1...365).contains(dayDistance) else { return [:] }
+
+        var covered: Set<Int> = []
+        var windows: [String: (start: TimeInterval, end: TimeInterval)] = [:]
+        let dayCount = dayDistance + 1
+        for label in labels {
+            let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard normalized.hasPrefix("DAY") else { return [:] }
+            let bounds = normalized.dropFirst(3).split(separator: "-", omittingEmptySubsequences: false)
+            guard (1...2).contains(bounds.count), let first = bounds.first.flatMap({ Int($0) }),
+                  let last = bounds.last.flatMap({ Int($0) }), first > 0, first <= last, last <= dayCount,
+                  covered.isDisjoint(with: first...last),
+                  let start = calendar.date(byAdding: .day, value: first - 1, to: period.start),
+                  let end = calendar.date(byAdding: .day, value: last, to: period.start) else { return [:] }
+            covered.formUnion(first...last)
+            windows[label] = (start.timeIntervalSince1970, end.timeIntervalSince1970)
+        }
+        return covered.count == dayCount ? windows : [:]
+    }
 
     private struct RawTaskGroup {
         let props: JSONValue
@@ -1031,7 +1139,7 @@ public enum ActivityParser: Sendable {
         }
         let activePeriods = periods.filter { $0.0 <= nowTimestamp && nowTimestamp < $0.1 }
         let displayLabel: String
-        if let maxEnd = activePeriods.map(\.1).max() {
+        if !nodes.contains(where: \.usesCalendarSchedule), let maxEnd = activePeriods.map(\.1).max() {
             var cal = Calendar(identifier: .gregorian)
             cal.timeZone = bilibiliTimeZone
             let dt = Date(timeIntervalSince1970: maxEnd)

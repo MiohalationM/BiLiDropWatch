@@ -12,6 +12,7 @@ public struct WatchOptions: Sendable, Equatable {
     public var autoClaim: Bool
     public let manualTaskIDs: [String]
     public let watchThreads: Int
+    public let manualStageLabel: String?
 
     public init(
         accountID: Int64,
@@ -22,7 +23,8 @@ public struct WatchOptions: Sendable, Equatable {
         checkInterval: Int = 10,
         autoClaim: Bool = true,
         manualTaskIDs: [String] = [],
-        watchThreads: Int = 1
+        watchThreads: Int = 1,
+        manualStageLabel: String? = nil
     ) {
         self.accountID = accountID
         self.accountName = accountName
@@ -33,6 +35,7 @@ public struct WatchOptions: Sendable, Equatable {
         self.autoClaim = autoClaim
         self.manualTaskIDs = manualTaskIDs
         self.watchThreads = min(max(watchThreads, 1), Self.maxWatchThreads)
+        self.manualStageLabel = manualStageLabel
     }
 }
 
@@ -123,7 +126,7 @@ public struct WatchTimingConfig: Sendable {
     public let clockOffsetNow: @Sendable () -> TimeInterval
 
     public init(
-        watchStartInterval: TimeInterval = 1.0,
+        watchStartInterval: TimeInterval = 1.0 / 3.0,
         reconnectBackoff: TimeInterval = 8.0,
         waitingLiveRetry: TimeInterval = 30.0,
         claimSubmitDelay: TimeInterval = 3.0,
@@ -167,6 +170,7 @@ public actor LiveWatcher {
     private let timing: WatchTimingConfig
     private let clientFactory: ClientFactory
     private let sleepFn: Sleeper
+    private let connectionStartPacer: ConnectionStartPacer
 
     private var runningState = false
     private var stopRequested = false
@@ -193,6 +197,7 @@ public actor LiveWatcher {
     private var allTasks: [ActivityTaskNode] = []
     private var focusedGroup: FocusedTaskGroup?
     private var lastTaskSync: Date?
+    private var progressDay: Date?
     private var lastTaskSummarySignature: String = ""
     private var lastProgressSignature: String = ""
 
@@ -230,10 +235,22 @@ public actor LiveWatcher {
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
     ) {
+        self.init(options: options, timing: timing, clientFactory: clientFactory, sleep: sleep,
+                  connectionStartPacer: ConnectionStartPacer(interval: timing.watchStartInterval, now: timing.clockOffsetNow, sleep: sleep))
+    }
+
+    init(
+        options: WatchOptions,
+        timing: WatchTimingConfig,
+        clientFactory: @escaping ClientFactory,
+        sleep: @escaping Sleeper,
+        connectionStartPacer: ConnectionStartPacer
+    ) {
         self.options = options
         self.timing = timing
         self.clientFactory = clientFactory
         self.sleepFn = sleep
+        self.connectionStartPacer = connectionStartPacer
     }
 
     public func start() {
@@ -496,19 +513,6 @@ public actor LiveWatcher {
         )
     }
 
-    /// Adaptive ramp-up delay: 1s per worker up to 100 threads, scaled smoothly up to ~100s beyond 100.
-    public func watchStartDelay(for workerID: Int) -> TimeInterval {
-        guard workerID > 1 else { return 0 }
-        if options.watchThreads <= 100 {
-            return TimeInterval(workerID - 1) * timing.watchStartInterval
-        }
-        let step = min(
-            timing.watchStartInterval,
-            max(min(0.15, timing.watchStartInterval), (timing.watchStartInterval * 99.0) / Double(options.watchThreads - 1))
-        )
-        return TimeInterval(workerID - 1) * step
-    }
-
     // MARK: - Main Guard & Watch Workers
 
     private func runGuardLoop() async {
@@ -577,10 +581,6 @@ public actor LiveWatcher {
     }
 
     private func runWatchWorker(workerID: Int, initialRoom: RoomInfo) async {
-        let startDelay = watchStartDelay(for: workerID)
-        if startDelay > 0 {
-            try? await sleepFn(startDelay)
-        }
         guard !stopRequested && !Task.isCancelled else { return }
 
         var routeClient: (any BilibiliWatchClient)?
@@ -607,12 +607,18 @@ public actor LiveWatcher {
                 continue
             }
 
-            if routeClient == nil {
-                routeClient = clientFactory(options.cookie, true)
-            }
-            guard let client = routeClient else { continue }
-
             do {
+                try await connectionStartPacer.waitForTurn(accountID: options.accountID)
+                guard !stopRequested && !Task.isCancelled else { return }
+                if let latest = self.room, latest.roomID == currentRoom.roomID {
+                    currentRoom = latest
+                    if !latest.isLive { continue }
+                }
+                if routeClient == nil {
+                    routeClient = clientFactory(options.cookie, true)
+                }
+                guard let client = routeClient else { continue }
+
                 if currentRoom.roomID <= 0 {
                     currentRoom = try await client.getRoomInfo(roomID: options.roomID)
                 }
@@ -667,7 +673,7 @@ public actor LiveWatcher {
                 if options.watchThreads <= 5 {
                     emit("挂宝", "通道 #\(workerID) 连接中断：\(msg)，稍后自动重连")
                 }
-                await client.close()
+                if let client = routeClient { await client.close() }
                 routeClient = nil
                 try? await sleepFn(timing.reconnectBackoff)
             }
@@ -848,7 +854,7 @@ public actor LiveWatcher {
             if error is CancellationError { return activityTrackingIDs }
             emit("奖励", "暂未读取到活动任务，稍后会自动重试：\(friendlyError(error))")
             nextDiscoveryAt = timing.clockOffsetNow() + timing.discoveryRetryTTL
-            return []
+            return activityTrackingIDs
         }
     }
 
@@ -867,15 +873,17 @@ public actor LiveWatcher {
             if let serverTime {
                 bilibiliTimeOffset = serverTime - Date().timeIntervalSince1970
             }
-            let enriched = ActivityParser.enrichNodes(rawNodes, with: activityMetaByID)
+            let enriched = ActivityParser.activityProgressNodes(rawNodes, metadataByID: activityMetaByID)
             let nowTs = currentBilibiliTimestamp()
-            let watchNodes = ActivityParser.watchProgressNodes(from: enriched, trackingTaskIDs: trackingIDs, nowTimestamp: nowTs)
-            lastActivityProgressAvailable = !watchNodes.isEmpty || !enriched.isEmpty
+            let focus = ActivityParser.focusTaskNodes(enriched, nowTimestamp: nowTs, manualStageLabel: options.manualStageLabel)
+            lastActivityProgressAvailable = focus.hasReportedProgress
+            guard !enriched.isEmpty else { return false }
             return recordTaskProgress(
                 nodes: enriched,
                 trackingIDs: trackingIDs,
                 announceClaimable: announceClaimable,
-                trackServerProgress: true
+                progressAvailable: lastActivityProgressAvailable,
+                nowTs: nowTs
             )
         } catch {
             if !(error is CancellationError) {
@@ -893,13 +901,23 @@ public actor LiveWatcher {
         lastGenericProgressAvailable = false
         do {
             let nodes = try await client.getUserTaskProgress(upID: upID, taskID: nil)
-            let watchNodes = ActivityParser.watchProgressNodes(from: nodes, trackingTaskIDs: [], nowTimestamp: currentBilibiliTimestamp())
-            lastGenericProgressAvailable = !watchNodes.isEmpty
+            guard !nodes.isEmpty else { return false }
+            let nowTs = currentBilibiliTimestamp()
+            let focus = ActivityParser.focusTaskNodes(nodes, nowTimestamp: nowTs)
+            lastGenericProgressAvailable = focus.hasReportedProgress
+            if !activityTrackingIDs.isEmpty || allTasks.contains(where: \.isActivityTask) {
+                let activityIDs = Set(allTasks.filter(\.isActivityTask).map(\.id))
+                return updateClaimableTasks(
+                    from: nodes.filter { !activityIDs.contains($0.id) },
+                    announceClaimable: announceClaimable
+                )
+            }
             return recordTaskProgress(
                 nodes: nodes,
                 trackingIDs: [],
                 announceClaimable: announceClaimable,
-                trackServerProgress: activityTrackingIDs.isEmpty
+                progressAvailable: lastGenericProgressAvailable,
+                nowTs: nowTs
             )
         } catch {
             if !(error is CancellationError) {
@@ -913,23 +931,44 @@ public actor LiveWatcher {
         nodes: [ActivityTaskNode],
         trackingIDs: [String],
         announceClaimable: Bool,
-        trackServerProgress: Bool
+        progressAvailable: Bool,
+        nowTs: TimeInterval
     ) -> Bool {
-        let nowTs = currentBilibiliTimestamp()
-        let focused = ActivityParser.focusTaskNodes(nodes, nowTimestamp: nowTs)
-        let retained = retainConfirmedProgress(newNodes: nodes, previousNodes: allTasks)
+        let day = ActivityParser.bilibiliDay(containing: Date(timeIntervalSince1970: nowTs))
+        let sameDay = progressDay == day
+        if !sameDay {
+            if progressDay != nil {
+                claimedMarkers.removeAll()
+                claimableTaskIDs.removeAll()
+                claimableIsActivity.removeAll()
+                completedUnreceivedTaskIDs.removeAll()
+                claimableGeneral = false
+                generalClaimSuppressed = false
+            }
+            progressDay = day
+            lastTaskSync = nil
+            lastTaskSummarySignature = ""
+            lastProgressSignature = ""
+            serverProgressSamples.removeAll()
+            serverProgressMaxScore = nil
+            autoClaimHasPendingTasks = nil
+            autoClaimWaitNoticeShown = false
+        }
+        let retained = sameDay ? retainConfirmedProgress(newNodes: nodes, previousNodes: allTasks) : nodes
         allTasks = retained
-        focusedGroup = ActivityParser.focusTaskNodes(retained, nowTimestamp: nowTs)
-        lastTaskSync = Date()
+        let focused = ActivityParser.focusTaskNodes(retained, nowTimestamp: nowTs, manualStageLabel: options.manualStageLabel)
+        focusedGroup = focused
+        if progressAvailable { lastTaskSync = Date() }
 
-        let watchNodes = ActivityParser.watchProgressNodes(from: retained, trackingTaskIDs: trackingIDs, nowTimestamp: nowTs)
+        let watchNodes = ActivityParser.watchProgressNodes(from: focused.nodes, trackingTaskIDs: trackingIDs, nowTimestamp: nowTs)
         if !watchNodes.isEmpty {
-            let pending = ActivityParser.hasPendingWatchProgress(from: retained, trackingTaskIDs: trackingIDs, nowTimestamp: nowTs)
+            let pending = ActivityParser.hasPendingWatchProgress(from: focused.nodes, trackingTaskIDs: trackingIDs, nowTimestamp: nowTs)
             autoClaimHasPendingTasks = pending
             if pending == false { autoClaimWaitNoticeShown = false }
         }
 
-        if trackServerProgress, let score = ActivityParser.maxWatchProgressMinutes(from: retained, trackingTaskIDs: trackingIDs, nowTimestamp: nowTs) {
+        if progressAvailable,
+           let score = ActivityParser.maxWatchProgressMinutes(from: focused.nodes, trackingTaskIDs: trackingIDs, nowTimestamp: nowTs) {
             let sig = "\(focused.groupLabel)|\(trackingIDs.sorted().joined(separator: ","))"
             if sig != lastProgressSignature {
                 lastProgressSignature = sig
@@ -947,9 +986,12 @@ public actor LiveWatcher {
             emit("奖励", "\(focused.headerText)（\(minText)）")
         }
 
-        // Update claimable sets (defense-in-depth: exclude non-reward utility timer widgets)
+        return updateClaimableTasks(from: retained, announceClaimable: announceClaimable)
+    }
+
+    private func updateClaimableTasks(from nodes: [ActivityTaskNode], announceClaimable: Bool) -> Bool {
         let upKeyPrefix = lastUpID.map { "\($0):" } ?? ""
-        let rewardCandidates = retained.filter { !$0.isUtilityTimer }
+        let rewardCandidates = ActivityParser.rewardNodes(from: nodes)
         let newlyCompletedUnreceived = Set(rewardCandidates.filter { $0.isProgressFull && !$0.isReceived }.map(\.id))
         let appearedIDs = Set(rewardCandidates.map(\.id))
         completedUnreceivedTaskIDs.subtract(appearedIDs)
@@ -1170,6 +1212,7 @@ public actor LiveWatcher {
 
     private func claimOneTask(client: any BilibiliWatchClient, upID: Int64, taskID: String, label: String) async throws -> Bool {
         let marker = "\(upID):\(taskID)"
+        let claimDay = ActivityParser.bilibiliDay(containing: Date(timeIntervalSince1970: currentBilibiliTimestamp()))
         if claimedMarkers.contains(marker) {
             claimableTaskIDs.remove(taskID)
             return true
@@ -1187,9 +1230,11 @@ public actor LiveWatcher {
         } catch let error as BilibiliAPIError where error.isAlreadyClaimed {
             alreadyReceived = true
         }
-        claimedMarkers.insert(marker)
-        claimableTaskIDs.remove(taskID)
-        completedUnreceivedTaskIDs.remove(taskID)
+        if ActivityParser.bilibiliDay(containing: Date(timeIntervalSince1970: currentBilibiliTimestamp())) == claimDay {
+            claimedMarkers.insert(marker)
+            claimableTaskIDs.remove(taskID)
+            completedUnreceivedTaskIDs.remove(taskID)
+        }
         return alreadyReceived
     }
 
@@ -1252,7 +1297,9 @@ public actor LiveWatcher {
 
         if mergedNodes != allTasks {
             allTasks = mergedNodes
-            focusedGroup = ActivityParser.focusTaskNodes(mergedNodes, nowTimestamp: currentBilibiliTimestamp())
+            focusedGroup = ActivityParser.focusTaskNodes(
+                mergedNodes, nowTimestamp: currentBilibiliTimestamp(), manualStageLabel: options.manualStageLabel
+            )
             lastTaskSync = Date()
         }
         if announceClaimable && newlyClaimableCount > 0 {
@@ -1272,10 +1319,9 @@ public actor LiveWatcher {
         logRefresh: Bool
     ) async -> Bool {
         if logRefresh { emit("领奖", "领取前刷新任务进度") }
-        let activityFound = await checkActivityTaskProgress(client: client, announceClaimable: announceClaimable)
-        let genericFound = await checkGenericUserTasks(client: client, upID: upID, announceClaimable: announceClaimable)
+        _ = await checkActivityTaskProgress(client: client, announceClaimable: announceClaimable)
+        _ = await checkGenericUserTasks(client: client, upID: upID, announceClaimable: announceClaimable)
         let explicitFound = await checkExplicitManualTaskIDs(client: client, upID: upID, announceClaimable: announceClaimable)
-        _ = activityFound || genericFound || explicitFound
         let hasActivityTasks = !activityTrackingIDs.isEmpty
         let available = lastActivityProgressAvailable || (!hasActivityTasks && lastGenericProgressAvailable) || explicitFound
         recordTaskMonitorHealth(available: available)

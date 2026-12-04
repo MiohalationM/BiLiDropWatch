@@ -1,8 +1,31 @@
-import DropsCore
+@testable import DropsCore
 import Foundation
 import Testing
 
 // MARK: - Crypto & Protocol Tests
+
+@Test func activityProgressKeepsZeroAndOneFromNetworkJSON() throws {
+    let response = """
+    {"code":0,"data":{"list":[{
+      "task_id":"today","task_name":"观看直播","task_status":1,
+      "indicators":[{"cur_value":0,"limit":30}],
+      "check_points":[{"sid":"tier-1","status":1,"list":[{"cur_value":0,"limit":30}]}]
+    },{
+      "task_id":"other","task_name":"观看直播","task_status":1,
+      "indicators":[{"cur_value":1,"limit":60}],
+      "check_points":[{"sid":"tier-2","status":1,"list":[{"cur_value":1,"limit":60}]}]
+    }]},"enabled":true,"disabled":false}
+    """
+    let foundation = try JSONSerialization.jsonObject(with: Data(response.utf8))
+    let payload = try #require(JSONValue.from(foundation))
+    #expect(payload["code"] == .int(0))
+    #expect(payload["enabled"] == .bool(true))
+    #expect(payload["disabled"] == .bool(false))
+    let data = try #require(payload["data"])
+    let progress = ActivityParser.normalizeTotalV2Progress(data, queriedTaskIDs: ["today", "other"]).nodes
+    #expect(progress.map(\.current) == [0, 1])
+    #expect(progress.map(\.taskStatus) == [1, 1])
+}
 
 @Test func wbiSigningMatchesPythonReference() {
     let imgKey = "7cd084941338484aae1ad9425b84077c"
@@ -101,6 +124,69 @@ import Testing
     #expect(objects[0]["disabled"]?.boolValue == false)
     #expect(objects[0]["note"]?.stringValue == "contains } brace and 'quote'")
     #expect(objects[0]["list"]?.arrayValue?.count == 3)
+}
+
+@Test func roomStartTimeReadsThePlatformTimestampAndBeijingTime() throws {
+    let expected = try #require(ISO8601DateFormatter().date(from: "2026-12-04T11:03:33+08:00"))
+    let now = expected.addingTimeInterval(3600)
+    let timestamp = JSONValue.object(["live_start_time": .int(Int64(expected.timeIntervalSince1970))])
+    let localTime = JSONValue.object(["live_time": .string("2026-12-04 11:03:33")])
+    #expect(LiveBilibiliClient.liveStartDate(in: timestamp, now: now) == expected)
+    #expect(LiveBilibiliClient.liveStartDate(in: localTime, now: now) == expected)
+    #expect(LiveBilibiliClient.liveStartDate(in: localTime, now: expected.addingTimeInterval(-1)) == nil)
+    let offline = JSONValue.object(["live_start_time": .int(0), "live_time": .string("0000-00-00 00:00:00")])
+    #expect(LiveBilibiliClient.liveStartDate(in: offline, now: now) == nil)
+}
+
+@Test func dayLabelsFollowTheActivityCalendarWhenPreviousRewardsAreComplete() throws {
+    let labels = ["DAY1-2", "DAY3", "DAY4", "DAY5"]
+    let panels = labels.enumerated().map { index, label in
+        """
+        { "name": "EvaTabs.Panel", "props": { "tabItem": { "tabItemProps": { "textContent": { "content": "\(label)" } } } },
+          "children": [{ "name": "EraTasklistPc", "props": { "tasklist": [{
+            "taskId": "parent-\(index)", "taskName": "\(label)观看直播",
+            "checkpoints": [{ "ztasksid": "reward-\(index)", "alias": "观看直播300分钟",
+                "awardname": "电竞补给", "status": 1, "list": [{ "limit": 300 }] }]
+          }] } }] }
+        """
+    }.joined(separator: ",")
+    let html = """
+    <script>window.__BILIACT_EVAPAGEDATA__ = {
+      "children": [
+        { "name": "EvaText", "props": { "content": "本次活动时间为12月02日-12月06日 直播时间内" } },
+        \(panels)
+      ]
+    };</script>
+    """
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-04T00:00:00+08:00")).timeIntervalSince1970
+    let discovery = try #require(ActivityParser.discoverActivityTasks(in: html, serverTime: start))
+    let metadata = Dictionary(uniqueKeysWithValues: discovery.tasks.map { ($0.id, $0) })
+    let previous = ActivityTaskNode(id: "reward-0", current: 480, target: 480, taskStatus: 3)
+    let today = ActivityTaskNode(id: "reward-1", current: 0, target: 300, taskStatus: 1)
+    let merged = ActivityParser.activityProgressNodes([previous, today], metadataByID: metadata)
+
+    #expect(ActivityParser.focusTaskNodes(merged, nowTimestamp: start - 1).groupLabel == "DAY1-2")
+    let current = ActivityParser.focusTaskNodes(merged, nowTimestamp: start)
+    #expect(current.groupLabel == "DAY3")
+    #expect(!current.allReceived)
+    #expect(current.nodes.first?.current == 0)
+    #expect(current.nodes.first?.target == 300)
+    let stages = ActivityParser.stageGroups(from: merged, nowTimestamp: start)
+    #expect(stages.first(where: \.isFocused)?.label == "DAY3")
+
+    let partial = ActivityParser.activityProgressNodes([previous], metadataByID: metadata)
+    let pending = ActivityParser.focusTaskNodes(partial, nowTimestamp: start)
+    #expect(pending.groupLabel == "DAY3")
+    #expect(pending.nodes.map(\.id) == ["reward-1"])
+    #expect(pending.nodes.first?.current == nil)
+    #expect(!pending.allReceived)
+
+    let mismatched = html.replacingOccurrences(of: "12月06日", with: "12月07日")
+    let withoutSchedule = try #require(ActivityParser.discoverActivityTasks(in: mismatched, serverTime: start))
+    #expect(withoutSchedule.tasks.allSatisfy { $0.activeStart == nil })
+    #expect(ActivityParser.focusTaskNodes(withoutSchedule.tasks, nowTimestamp: start, manualStageLabel: "DAY3").groupLabel == "DAY3")
+    #expect(ActivityParser.focusTaskNodes(merged, nowTimestamp: start, manualStageLabel: "DAY4").groupLabel == "DAY3")
 }
 
 @Test func activityParserFlattensCheckpointsAndFocusesActivePeriod() {
@@ -204,6 +290,8 @@ private actor MockWatchBackend {
     var omitHeartbeatRotation = false
     var activityFailuresRemaining = 0
     var activityNodes: [ActivityTaskNode] = []
+    var activityProgressOverride: [ActivityTaskNode]?
+    var progressServerTime: TimeInterval?
     var userNodes: [ActivityTaskNode] = []
     var claimErrors: [String: BilibiliAPIError] = [:]
     var claimGate: TestGate?
@@ -218,6 +306,13 @@ private actor MockWatchBackend {
     func setOmitHeartbeatRotation(_ v: Bool) { omitHeartbeatRotation = v }
     func setActivityFailures(_ n: Int) { activityFailuresRemaining = n }
     func setActivityNodes(_ nodes: [ActivityTaskNode]) { activityNodes = nodes }
+    func setActivityProgress(_ nodes: [ActivityTaskNode], serverTime: TimeInterval? = nil) {
+        activityProgressOverride = nodes
+        progressServerTime = serverTime
+    }
+    func getActivityProgress() -> ([ActivityTaskNode], TimeInterval) {
+        (activityProgressOverride ?? activityNodes, progressServerTime ?? Date().timeIntervalSince1970)
+    }
     func setUserNodes(_ nodes: [ActivityTaskNode]) { userNodes = nodes }
     func setClaimError(_ err: BilibiliAPIError?, for id: String) { claimErrors[id] = err }
     func setClaimGate(_ gate: TestGate) { claimGate = gate }
@@ -300,8 +395,8 @@ private final class MockBilibiliClient: BilibiliWatchClient, @unchecked Sendable
             await backend.setActivityFailures(failures - 1)
             throw BilibiliAPIError.invalidResponse("totalv2 down")
         }
-        let nodes = await backend.activityNodes
-        return (nodes, taskIDs, Date().timeIntervalSince1970)
+        let (nodes, serverTime) = await backend.getActivityProgress()
+        return (nodes, taskIDs, serverTime)
     }
 
     func getUserTaskProgress(upID: Int64, taskID: String?) async throws -> [ActivityTaskNode] {
@@ -411,22 +506,68 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
 }
 
-@Test func customThreadsAbove100AndAdaptiveStagger() async {
-    let w200 = LiveWatcher(options: WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=1", roomID: "23612045", watchThreads: 200))
-    let w500 = LiveWatcher(options: WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=1", roomID: "23612045", watchThreads: 500))
+@Test func customThreadsAreCappedAt1000() {
     let clamped = WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=1", roomID: "23612045", watchThreads: 1500)
     #expect(clamped.watchThreads == WatchOptions.maxWatchThreads)
     #expect(WatchOptions.maxWatchThreads == 1000)
+}
 
-    #expect(await w200.watchStartDelay(for: 1) == 0.0)
-    let d200 = await w200.watchStartDelay(for: 200)
-    let d199 = await w200.watchStartDelay(for: 199)
-    #expect(d200 > d199)
-    #expect(d200 <= 105.0)
+@Test func connectionStartPacerIssues100PermitsOver33Seconds() async throws {
+    let clock = VirtualClock()
+    let start = clock.current()
+    let interval = WatchTimingConfig.standard.watchStartInterval
+    let pacer = ConnectionStartPacer(interval: interval, now: { clock.current() }, sleep: { clock.advance(by: $0) })
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for route in 0..<100 {
+            group.addTask { try await pacer.waitForTurn(accountID: Int64(route % 2)) }
+        }
+        try await group.waitForAll()
+    }
+    #expect(abs(clock.current() - start - 33) < 0.001)
+}
 
-    let d500 = await w500.watchStartDelay(for: 500)
-    #expect(d500 > 0)
-    #expect(d500 <= 105.0)
+@Test func accountsShareOnePacerAndCanCancelWhileWaiting() async throws {
+    let one = MockWatchBackend()
+    let two = MockWatchBackend()
+    let clock = VirtualClock()
+    let gate = TestGate()
+    let waits = LockCounter()
+    let interval = 0.5
+    let coordinator = MultiAccountWatcher(
+        optionsList: [
+            WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=a; DedeUserID=1", roomID: "1", autoClaim: false),
+            WatchOptions(accountID: 2, accountName: "B", cookie: "SESSDATA=b; DedeUserID=2", roomID: "1", autoClaim: false),
+        ],
+        timing: WatchTimingConfig(watchStartInterval: interval, clockOffsetNow: { clock.current() }),
+        clientFactory: { cookie, isRoute in
+            MockBilibiliClient(backend: cookie.contains("DedeUserID=1") ? one : two, routeTag: isRoute ? "route" : "main")
+        },
+        sleep: { seconds in
+            if seconds == interval {
+                _ = waits.next()
+                await gate.wait()
+            } else {
+                try await Task.sleep(for: .seconds(seconds))
+            }
+        }
+    )
+    await coordinator.start()
+    for _ in 0..<50 {
+        let firstEntered = await one.calls.contains("route:roomEntryAction")
+        let secondEntered = await two.calls.contains("route:roomEntryAction")
+        if waits.current() > 0 && (firstEntered || secondEntered) { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let firstStarted = await one.calls.contains("route:roomEntryAction")
+    let secondStarted = await two.calls.contains("route:roomEntryAction")
+    #expect(firstStarted != secondStarted)
+    #expect(waits.current() == 1)
+    let pending: Int64 = firstStarted ? 2 : 1
+    _ = await coordinator.stopAccount(pending)
+    await gate.release()
+    _ = await coordinator.stop()
+    let cancelled = pending == 1 ? one : two
+    #expect(await !cancelled.calls.contains("route:roomEntryAction"))
 }
 
 @Test func userFacingSummaryAndBadgesContainNoProtocolJargon() async throws {
@@ -458,13 +599,7 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     #expect(snap.summaryText.contains("路在线"))
 }
 
-@Test func liveWatcherEnforcesSessionOrderAndStagger() async throws {
-    let watcher = LiveWatcher(
-        options: WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=1; bili_jct=c", roomID: "23612045", watchThreads: 100)
-    )
-    #expect(await watcher.watchStartDelay(for: 1) == 0.0)
-    #expect(await watcher.watchStartDelay(for: 100) == 99.0)
-
+@Test func liveWatcherEnforcesSessionOrder() async throws {
     let backend = MockWatchBackend()
     await backend.setOmitHeartbeatRotation(true)
     let routeCounter = LockCounter()
@@ -586,6 +721,75 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     await watcher.stop()
     _ = await watcher.waitForStop(timeout: 1.0)
     #expect(snap2.focusedGroup?.nodes.first?.current == 15)
+}
+
+@Test func manualRefreshAndBatchClaimPreserveActivityProgress() async {
+    let backend = MockWatchBackend()
+    let activity = ActivityTaskNode(id: "activity", parentTaskID: "parent", taskName: "观看直播", current: 45, target: 60, taskStatus: 1)
+    await backend.setActivityNodes([activity])
+    let watcher = LiveWatcher(
+        options: WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=fixture", roomID: "1", autoClaim: false),
+        timing: fastTiming(), clientFactory: { _, _ in MockBilibiliClient(backend: backend) }
+    )
+
+    await watcher.refreshProgressOnce()
+    #expect(await watcher.snapshot(includeWorkers: false).allTasks == [activity])
+    let generic = ActivityTaskNode(id: "generic", taskName: "观看直播", current: 10, target: 10, taskStatus: 2, isActivityTask: false)
+    await backend.setUserNodes([generic])
+    await watcher.claimCompletedTasks()
+    await watcher.awaitClaimForTest()
+    #expect(await watcher.snapshot(includeWorkers: false).allTasks == [activity])
+    #expect(await backend.calls.contains("main:claimUser:generic"))
+}
+
+@Test func missingCurrentStageProgressDoesNotCountAsASuccessfulSync() async throws {
+    let backend = MockWatchBackend()
+    let now = Date().timeIntervalSince1970
+    let past = ActivityTaskNode(id: "past", parentTaskID: "past-parent", taskName: "观看直播", current: 60, target: 60, taskStatus: 3, groupLabel: "DAY1-2", activeStart: now - 7200, activeEnd: now - 3600)
+    let today = ActivityTaskNode(id: "today", parentTaskID: "today-parent", taskName: "观看直播", target: 60, groupLabel: "DAY3", activeStart: now - 1800, activeEnd: now + 1800)
+    await backend.setActivityNodes([past, today])
+    await backend.setActivityProgress([past])
+    let watcher = LiveWatcher(
+        options: WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=fixture", roomID: "1", autoClaim: false),
+        timing: fastTiming(), clientFactory: { _, _ in MockBilibiliClient(backend: backend) }
+    )
+
+    await watcher.refreshProgressOnce()
+    await watcher.refreshProgressOnce()
+    let missing = await watcher.snapshot(includeWorkers: false)
+    #expect(missing.focusedGroup?.groupLabel == "DAY3")
+    #expect(missing.focusedGroup?.nodes.first?.current == nil)
+    #expect(missing.lastTaskSync == nil)
+    #expect(missing.taskMonitorDegraded)
+
+    var confirmed = today
+    confirmed.current = 0
+    await backend.setActivityProgress([past, confirmed])
+    await watcher.refreshProgressOnce()
+    let recovered = await watcher.snapshot(includeWorkers: false)
+    #expect(recovered.focusedGroup?.nodes.first?.current == 0)
+    #expect(recovered.lastTaskSync != nil)
+    #expect(!recovered.taskMonitorDegraded)
+}
+
+@Test func nextBilibiliDayAcceptsZeroEvenWhenTheTaskIDIsReused() async throws {
+    let backend = MockWatchBackend()
+    let iso = ISO8601DateFormatter()
+    let before = try #require(iso.date(from: "2026-12-04T23:59:00+08:00")).timeIntervalSince1970
+    var node = ActivityTaskNode(id: "daily-reward", parentTaskID: "same-parent", taskName: "观看直播", current: 45, target: 60, taskStatus: 1)
+    await backend.setActivityNodes([node])
+    await backend.setActivityProgress([node], serverTime: before)
+    let watcher = LiveWatcher(
+        options: WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=fixture", roomID: "1", autoClaim: false),
+        timing: fastTiming(), clientFactory: { _, _ in MockBilibiliClient(backend: backend) }
+    )
+    await watcher.rediscoverTasksOnce()
+    #expect(await watcher.snapshot(includeWorkers: false).allTasks.first?.current == 45)
+
+    node.current = 0
+    await backend.setActivityProgress([node], serverTime: before + 120)
+    await watcher.rediscoverTasksOnce()
+    #expect(await watcher.snapshot(includeWorkers: false).allTasks.first?.current == 0)
 }
 
 @Test func togglingAutoClaimOnTriggersImmediateClaimWhenAllWatchTasksComplete() async throws {
@@ -959,6 +1163,34 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     let emptySnap = await coord.snapshot(includeWorkers: false)
     #expect(emptySnap.running == false)
     #expect(emptySnap.accounts.isEmpty)
+}
+
+@Test func multiAccountBatchClaimsOnlyTheGivenAccounts() async throws {
+    let backendA = MockWatchBackend()
+    let backendB = MockWatchBackend()
+    let reward = ActivityTaskNode(id: "reward", parentTaskID: "parent", taskName: "观看直播", current: 30, target: 30, taskStatus: 2)
+    await backendA.setActivityNodes([reward])
+    await backendB.setActivityNodes([reward])
+    let coordinator = MultiAccountWatcher(
+        optionsList: [
+            WatchOptions(accountID: 1, accountName: "A", cookie: "SESSDATA=a; DedeUserID=1", roomID: "1", autoClaim: false),
+            WatchOptions(accountID: 2, accountName: "B", cookie: "SESSDATA=b; DedeUserID=2", roomID: "1", autoClaim: false),
+        ],
+        staggerSeconds: 0,
+        timing: fastTiming(),
+        clientFactory: { cookie, _ in MockBilibiliClient(backend: cookie.contains("DedeUserID=1") ? backendA : backendB) }
+    )
+    await coordinator.claimCompletedTasks(accountIDs: [2])
+    await coordinator.awaitClaimForTest()
+    for _ in 0..<40 {
+        if await backendB.calls.contains("main:claimActivity:reward") { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let claimsOnA = await backendA.calls.filter { $0.contains(":claim") }
+    let claimsOnB = await backendB.calls.filter { $0.contains(":claim") }
+    _ = await coordinator.stop()
+    #expect(claimsOnA.isEmpty)
+    #expect(claimsOnB == ["main:claimActivity:reward"])
 }
 
 @Test(arguments: [1, 3])

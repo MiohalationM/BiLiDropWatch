@@ -100,8 +100,6 @@ public enum JSONValue: Sendable, Equatable {
         switch foundation {
         case is NSNull:
             return .null
-        case let flag as Bool:
-            return .bool(flag)
         case let number as NSNumber:
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
                 return .bool(number.boolValue)

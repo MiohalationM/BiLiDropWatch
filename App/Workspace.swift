@@ -28,6 +28,7 @@ struct RecentRoom: Codable, Identifiable, Equatable, Sendable {
 
 struct OverallWatchProgress: Equatable {
     let current: Double
+    let hasConfirmedProgress: Bool
     let target: Double
     let nextTarget: Double?
     let remaining: Double?
@@ -39,6 +40,7 @@ struct OverallWatchProgress: Equatable {
 
     static let empty = OverallWatchProgress(
         current: 0,
+        hasConfirmedProgress: false,
         target: 0,
         nextTarget: nil,
         remaining: nil,
@@ -133,24 +135,26 @@ struct AccountSync: Equatable {
 
         let filteredRewards = ActivityParser.rewardNodes(from: newTasks)
         rewardTasks = filteredRewards
-        stageGroups = ActivityParser.stageGroups(from: filteredRewards)
+        stageGroups = ActivityParser.stageGroups(from: filteredRewards, focusedGroupLabel: focused?.groupLabel)
         let readyCount = filteredRewards.filter(\.isClaimable).count
         claimableCount = readyCount
 
         let activeTasks = focused?.nodes ?? filteredRewards
         let watchNodes = ActivityParser.watchProgressNodes(from: activeTasks)
         let pool = watchNodes.isEmpty ? activeTasks : watchNodes
-        let current = pool.compactMap(\.current).max() ?? 0
+        let confirmed = pool.compactMap(\.current).max()
+        let current = confirmed ?? 0
         let targets = pool.compactMap(\.target).filter { $0 > 0 }.sorted()
         let maxTarget = targets.last ?? 0
         let nextTarget = targets.first { $0 > current }
-        let remaining = nextTarget.map { max(0, $0 - current) }
+        let remaining = confirmed.flatMap { value in nextTarget.map { max(0, $0 - value) } }
         let receivedCount = activeTasks.filter(\.isReceived).count
         let totalCount = activeTasks.count
         let allClaimed = !activeTasks.isEmpty && (focused?.allReceived == true || activeTasks.allSatisfy(\.isReceived))
         let allCompleted = maxTarget > 0 && current >= maxTarget
         overallProgress = OverallWatchProgress(
             current: current,
+            hasConfirmedProgress: confirmed != nil,
             target: maxTarget,
             nextTarget: nextTarget,
             remaining: remaining,
@@ -193,6 +197,7 @@ final class Workspace {
     var guarding = false
     let telemetry = GuardTelemetryModel()
     var selectedRewardStage: String? = nil
+    private var manualStageSelection: (scope: String, label: String)?
     var oneShotClaiming = false
     private var accountsClaimingSingle: Set<Int64> = []
     private var accountsBeingRemoved: Set<Int64> = []
@@ -224,6 +229,7 @@ final class Workspace {
 
     private let prefs = UserDefaults.standard
     private var multiWatcher: MultiAccountWatcher?
+    private var activeGuardAccountIDs: Set<Int64> = []
     private var guardSessionToken: UInt64 = 0
     private var startGuardTask: Task<Void, Never>?
     private var sleepActivity: NSObjectProtocol?
@@ -295,6 +301,28 @@ final class Workspace {
         selectedAccountSync?.stageGroups ?? []
     }
 
+    var manualStageLabel: String? {
+        guard manualStageSelection?.scope == currentRoomScopeKey else { return nil }
+        return manualStageSelection?.label
+    }
+
+    var canSelectCurrentStage: Bool {
+        rewardStageGroups.count > 1 && rewardStageGroups.allSatisfy { $0.activeStart == nil }
+    }
+
+    func setCurrentStage(_ label: String?) {
+        guard !guarding, canSelectCurrentStage else { return }
+        let scope = currentRoomScopeKey
+        manualStageSelection = label.map { (scope, $0) }
+        selectedRewardStage = nil
+        for (uid, existing) in accountSync where existing.roomScopeKey == scope {
+            var sync = existing
+            let focused = ActivityParser.focusTaskNodes(sync.allTasks, manualStageLabel: label)
+            sync.applyTasks(sync.allTasks, focused: focused, scopeKey: scope)
+            accountSync[uid] = sync
+        }
+    }
+
     var activeSelectedStageGroup: TaskStageGroup? {
         let stages = rewardStageGroups
         if let selectedRewardStage, let matched = stages.first(where: { $0.label == selectedRewardStage }) {
@@ -329,17 +357,18 @@ final class Workspace {
         return []
     }
 
+    private var batchClaimAccounts: [Account] {
+        guard guarding else { return participatingAccounts }
+        return accounts.filter { activeGuardAccountIDs.contains($0.id) && !accountsBeingRemoved.contains($0.id) }
+    }
+
     var claimableCount: Int {
-        let selectedCount = selectedAccountSync?.claimableCount ?? 0
         let scope = currentRoomScopeKey
-        let participating = participatingAccounts
-        guard !participating.isEmpty else { return selectedCount }
-        let totalParticipating = participating.reduce(0) { sum, acc in
+        return batchClaimAccounts.reduce(0) { sum, acc in
             guard let sync = accountSync[acc.id],
                   sync.roomScopeKey.isEmpty || sync.roomScopeKey == scope else { return sum }
             return sum + sync.claimableCount
         }
-        return max(selectedCount, totalParticipating)
     }
 
     var nextUpcomingStage: UpcomingStageInfo? {
@@ -423,7 +452,7 @@ final class Workspace {
         guard guarding else { return nil }
         if claimableCount > 0 { return "可领 \(claimableCount)" }
         let stats = overallWatchProgress
-        if stats.target > 0 {
+        if stats.target > 0 && stats.hasConfirmedProgress {
             return "\(ActivityParser.formatMinutes(stats.current))/\(ActivityParser.formatMinutes(stats.target))m"
         }
         return "挂宝中"
@@ -669,6 +698,7 @@ final class Workspace {
         actionMessage = nil
         consecutiveAllClaimedPolls = 0
         sessionSuppressAutoStop = ignoreAutoStopForSession
+        activeGuardAccountIDs.removeAll()
         guarding = true
         beginPreventSleep()
         telemetry.reset()
@@ -677,6 +707,7 @@ final class Workspace {
         let interval = defaultPollSeconds
         let autoClaimEnabled = autoClaim
         let manualIDs = Bilibili.taskIDs(taskInput)
+        let stageLabel = manualStageLabel
         let customActivityURL = Bilibili.officialURL(activityInput)
 
         startGuardTask = Task { [weak self] in
@@ -696,7 +727,8 @@ final class Workspace {
                         checkInterval: interval,
                         autoClaim: autoClaimEnabled,
                         manualTaskIDs: manualIDs,
-                        watchThreads: threads
+                        watchThreads: threads,
+                        manualStageLabel: stageLabel
                     ))
                 } catch {
                     guard let self, self.guardSessionToken == sessionToken else { return }
@@ -723,6 +755,7 @@ final class Workspace {
 
             let coordinator = MultiAccountWatcher(optionsList: optionsList)
             self.multiWatcher = coordinator
+            self.activeGuardAccountIDs = Set(optionsList.map(\.accountID))
             await coordinator.start()
 
             guard !Task.isCancelled, self.guardSessionToken == sessionToken, self.guarding else {
@@ -754,6 +787,8 @@ final class Workspace {
                       self.multiWatcher === coordinator else { break }
 
                 self.telemetry.apply(snap)
+                let activeIDs = Set(snap.accounts.filter { !$0.loginExpired }.map(\.accountID))
+                if self.activeGuardAccountIDs != activeIDs { self.activeGuardAccountIDs = activeIDs }
 
                 if let firstRoom = snap.accounts.compactMap(\.room).first(where: { $0.roomID > 0 }) {
                     if self.roomInfo != firstRoom {
@@ -764,8 +799,10 @@ final class Workspace {
                 for accSnap in snap.accounts {
                     let existing = self.accountSync[accSnap.accountID, default: AccountSync()]
                     var updated = existing
-                    updated.applyTasks(accSnap.allTasks, focused: accSnap.focusedGroup, scopeKey: scopeKey)
-                    updated.lastSync = accSnap.lastTaskSync ?? updated.lastSync
+                    if !accSnap.allTasks.isEmpty || accSnap.lastTaskSync != nil {
+                        updated.applyTasks(accSnap.allTasks, focused: accSnap.focusedGroup, scopeKey: scopeKey)
+                        updated.lastSync = accSnap.lastTaskSync
+                    }
                     updated.issue = accSnap.issue
                     updated.claiming = accSnap.claiming
                     updated.taskMonitorDegraded = accSnap.taskMonitorDegraded
@@ -801,7 +838,8 @@ final class Workspace {
                 }
                 if self.autoStopWhenCompleted && !self.sessionSuppressAutoStop && self.guarding && !snap.accounts.isEmpty {
                     let allClaimed = snap.accounts.allSatisfy { acc in
-                        guard let focused = acc.focusedGroup, !focused.nodes.isEmpty else { return false }
+                        guard let focused = acc.focusedGroup, !focused.nodes.isEmpty,
+                              acc.lastTaskSync != nil, !acc.taskMonitorDegraded else { return false }
                         return focused.allReceived && !acc.claiming && !acc.allTasks.contains(where: \.isClaimable)
                     }
                     if allClaimed {
@@ -883,9 +921,10 @@ final class Workspace {
 
     func claimNow() {
         if guarding {
-            guard let coordinator = multiWatcher else { return }
+            let targetIDs = Set(batchClaimAccounts.map(\.id))
+            guard !targetIDs.isEmpty, let coordinator = multiWatcher else { return }
             Task {
-                await coordinator.claimCompletedTasks()
+                await coordinator.claimCompletedTasks(accountIDs: targetIDs)
                 log("领奖", "已触发批量领奖")
             }
             return
@@ -893,8 +932,7 @@ final class Workspace {
 
         guard !oneShotClaiming, accountsClaimingSingle.isEmpty else { return }
         guard let targetRoomID = roomID else { return }
-        var targets = accounts.filter { syncedAccounts.contains($0.id) && !accountsBeingRemoved.contains($0.id) }
-        if targets.isEmpty, let current = account, !accountsBeingRemoved.contains(current.id) { targets = [current] }
+        let targets = batchClaimAccounts
         guard !targets.isEmpty else {
             message = "请先登录 B 站账号"
             return
@@ -926,7 +964,7 @@ final class Workspace {
                     await watcher.claimCompletedTasks()
                     await watcher.awaitClaimForTest()
                     let snap = await watcher.snapshot(includeWorkers: false)
-                    if currentRoomScopeKey == scopeKey, accounts.contains(where: { $0.id == acc.id }) {
+                    if !snap.allTasks.isEmpty, currentRoomScopeKey == scopeKey, accounts.contains(where: { $0.id == acc.id }) {
                         var sync = accountSync[acc.id, default: AccountSync()]
                         sync.applyTasks(snap.allTasks, focused: snap.focusedGroup, scopeKey: scopeKey)
                         sync.lastSync = snap.lastTaskSync ?? sync.lastSync
@@ -1007,6 +1045,27 @@ final class Workspace {
                 recordLoginIssue(error, for: acc.id)
                 log("领奖", "[\(acc.displayName)] 领取失败：\(node.rewardDisplayTitle)：\(error.localizedDescription)")
             }
+        }
+    }
+
+    func refreshIdleProgressIfStale() {
+        guard !guarding, account != nil else { return }
+        if let date = currentLastSync, Date().timeIntervalSince(date) < Double(defaultPollSeconds) { return }
+        refresh()
+    }
+
+    func refreshAtBilibiliDayBoundary() async {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = ActivityParser.bilibiliTimeZone
+        while !Task.isCancelled {
+            let now = Date()
+            guard let nextDay = calendar.dateInterval(of: .day, for: now)?.end else { return }
+            do {
+                try await Task.sleep(for: .seconds(max(0, nextDay.timeIntervalSince(now))))
+            } catch {
+                return
+            }
+            if !guarding, account != nil { refresh() }
         }
     }
 
@@ -1105,25 +1164,42 @@ final class Workspace {
                     return .failure(error)
                 }
             }, receive: { [weak self] uid, result in
-                guard let self else { return }
+                guard let self, scopeKey == currentRoomScopeKey else { return }
                 var sync = accountSync[uid, default: AccountSync()]
                 sync.syncing = false
                 let name = accounts.first { $0.id == uid }?.displayName ?? String(uid)
                 switch result {
                 case .success(let payload):
-                    guard scopeKey == self.currentRoomScopeKey else { break }
-                    let enriched = ActivityParser.enrichNodes(payload.nodes, with: metaByID)
-                    let nowTs = payload.serverTime ?? discovery?.serverTime ?? Date().timeIntervalSince1970
-                    let focused = ActivityParser.focusTaskNodes(enriched, nowTimestamp: nowTs)
-                    sync.applyTasks(enriched, focused: focused, scopeKey: scopeKey)
-                    sync.lastSync = Date()
-                    sync.issue = nil
+                    let enriched = ActivityParser.activityProgressNodes(payload.nodes, metadataByID: metaByID)
+                    let nowTs = payload.serverTime ?? Date().timeIntervalSince1970
+                    let focused = ActivityParser.focusTaskNodes(enriched, nowTimestamp: nowTs, manualStageLabel: manualStageLabel)
                     accountsNeedingLogin.remove(uid)
-                    if !enriched.isEmpty {
+                    if focused.hasReportedProgress {
+                        sync.applyTasks(enriched, focused: focused, scopeKey: scopeKey)
+                        sync.lastSync = Date()
+                        sync.issue = nil
                         log("奖励", "\(name) 已更新 \(focused.nodes.count) 项奖励进度")
+                    } else {
+                        let today = ActivityParser.bilibiliDay(containing: Date(timeIntervalSince1970: nowTs))
+                        let previousDay = sync.lastSync.map(ActivityParser.bilibiliDay(containing:))
+                        let keepConfirmed = sync.roomScopeKey == scopeKey && previousDay == today
+                            && (focused.nodes.isEmpty || sync.focusedGroup?.groupLabel == focused.groupLabel)
+                        if !keepConfirmed {
+                            sync.applyTasks(enriched, focused: focused, scopeKey: scopeKey)
+                            sync.lastSync = nil
+                        }
+                        let issue = "B 站暂未返回当前场次进度"
+                        if sync.issue != issue { log("奖励", "\(name) · \(issue)") }
+                        sync.issue = issue
                     }
                 case .failure(let error):
                     let issue = (error as? LocalizedError)?.errorDescription ?? "同步失败，请稍后重试"
+                    let knownTasks = sync.roomScopeKey == scopeKey ? sync.allTasks : []
+                    let enriched = ActivityParser.activityProgressNodes(knownTasks, metadataByID: metaByID)
+                    if !enriched.isEmpty {
+                        let focused = ActivityParser.focusTaskNodes(enriched, manualStageLabel: manualStageLabel)
+                        sync.applyTasks(enriched, focused: focused, scopeKey: scopeKey)
+                    }
                     if sync.issue != issue { log("奖励", "\(name) · \(issue)") }
                     sync.issue = issue
                     recordLoginIssue(error, for: uid)

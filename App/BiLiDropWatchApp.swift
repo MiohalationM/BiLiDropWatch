@@ -14,6 +14,12 @@ struct BiLiDropWatchApp: App {
                     model.refreshAllCookieHealth()
                     model.refresh()
                 }
+                .task {
+                    await model.refreshAtBilibiliDayBoundary()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    model.refreshIdleProgressIfStale()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.stop()
                 }
@@ -268,11 +274,13 @@ private struct MenuBarPopoverView: View {
 
             if stats.target > 0 || stats.totalCount > 0 {
                 VStack(alignment: .leading, spacing: 5) {
-                    if stats.target > 0 {
+                    if stats.target > 0 && stats.hasConfirmedProgress {
                         ProgressView(value: min(max(stats.current, 0), stats.target), total: stats.target)
                     }
                     HStack {
-                        if stats.totalCount > 0 {
+                        if !stats.hasConfirmedProgress && !stats.allClaimed {
+                            Text("观看进度待同步")
+                        } else if stats.totalCount > 0 {
                             Text("已领 \(stats.receivedCount)/\(stats.totalCount) 项 · \(ActivityParser.formatMinutes(stats.current))m")
                         } else {
                             Text("已确认 \(ActivityParser.formatMinutes(stats.current)) / \(ActivityParser.formatMinutes(stats.target)) 分钟")

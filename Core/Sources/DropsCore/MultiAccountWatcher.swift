@@ -52,6 +52,9 @@ public actor MultiAccountWatcher {
         self.claimStaggerSeconds = staggerSeconds
         self.sleepFn = sleep
 
+        let connectionStartPacer = ConnectionStartPacer(
+            interval: timing.watchStartInterval, now: timing.clockOffsetNow, sleep: sleep
+        )
         var identityOwner: [String: String] = [:]
         for opt in optionsList {
             let identity = BilibiliSigning.accountIdentity(cookie: opt.cookie)
@@ -64,7 +67,8 @@ public actor MultiAccountWatcher {
                 continue
             }
             identityOwner[identity] = opt.accountName
-            let watcher = LiveWatcher(options: opt, timing: timing, clientFactory: clientFactory, sleep: sleep)
+            let watcher = LiveWatcher(options: opt, timing: timing, clientFactory: clientFactory, sleep: sleep,
+                                      connectionStartPacer: connectionStartPacer)
             children.append((opt.accountID, opt.accountName, opt.watchThreads, watcher))
             totalTargetRoutes += opt.watchThreads
         }
@@ -165,7 +169,7 @@ public actor MultiAccountWatcher {
         }
     }
 
-    public func claimCompletedTasks() {
+    public func claimCompletedTasks(accountIDs: Set<Int64>? = nil) {
         guard claimTask == nil else {
             coordinatorEvents.append(AccountLogEvent(
                 accountID: 0,
@@ -175,13 +179,14 @@ public actor MultiAccountWatcher {
             return
         }
         claimTask = Task { [weak self] in
-            await self?.runStaggeredClaim()
+            await self?.runStaggeredClaim(accountIDs: accountIDs)
         }
     }
 
-    private func runStaggeredClaim() async {
+    private func runStaggeredClaim(accountIDs: Set<Int64>?) async {
         defer { claimTask = nil }
-        for (index, item) in children.enumerated() {
+        let targets = children.filter { accountIDs?.contains($0.accountID) ?? true }
+        for (index, item) in targets.enumerated() {
             if stopRequested || Task.isCancelled { return }
             if index > 0 && claimStaggerSeconds > 0 {
                 try? await sleepFn(claimStaggerSeconds)

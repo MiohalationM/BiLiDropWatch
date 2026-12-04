@@ -152,13 +152,11 @@ public enum GuardActionResolver: Sendable {
         calendar.timeZone = ActivityParser.bilibiliTimeZone
         let date = Date(timeIntervalSince1970: start)
         let components = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
-        let formatted = String(
-            format: "%d月%d日 %02d:%02d",
-            components.month ?? 0,
-            components.day ?? 0,
-            components.hour ?? 0,
-            components.minute ?? 0
-        )
+        let dateText = String(format: "%d月%d日", components.month ?? 0, components.day ?? 0)
+        let hasOnlyCalendarDate = next.nodes.contains(where: \.usesCalendarSchedule)
+        let formatted = hasOnlyCalendarDate
+            ? dateText
+            : dateText + String(format: " %02d:%02d", components.hour ?? 0, components.minute ?? 0)
         return UpcomingStageInfo(label: next.label, startTimestamp: start, formattedStartTime: formatted)
     }
 }

@@ -12,6 +12,7 @@ public struct RoomInfo: Sendable, Equatable {
     public let message: String
     public let coverURL: URL?
     public let anchorFaceURL: URL?
+    public let liveStartedAt: Date?
 
     public var isLive: Bool { liveStatus == 1 }
 
@@ -26,7 +27,8 @@ public struct RoomInfo: Sendable, Equatable {
         areaID: Int = 0,
         message: String = "",
         coverURL: URL? = nil,
-        anchorFaceURL: URL? = nil
+        anchorFaceURL: URL? = nil,
+        liveStartedAt: Date? = nil
     ) {
         self.roomID = roomID
         self.title = title
@@ -39,6 +41,7 @@ public struct RoomInfo: Sendable, Equatable {
         self.message = message
         self.coverURL = coverURL
         self.anchorFaceURL = anchorFaceURL
+        self.liveStartedAt = liveStartedAt
     }
 }
 
@@ -241,7 +244,7 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
             base: "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom",
             params: [("room_id", normalized), ("web_location", "444.8")]
         )
-        let (payload, _) = try await getJSON(url: signed, headers: liveHeaders(roomID: roomNum))
+        let (payload, serverDate) = try await getJSON(url: signed, headers: liveHeaders(roomID: roomNum))
         let code = payload["code"]?.intValue ?? -1
         guard code == 0 else {
             return RoomInfo(roomID: 0, message: payload["message"]?.stringValue ?? "房间状态检查失败")
@@ -263,8 +266,24 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
             areaID: room["area_id"]?.intValue ?? 0,
             message: liveStatus == 1 ? "直播中" : "未开播",
             coverURL: BilibiliSigning.httpsMediaURL(coverRaw),
-            anchorFaceURL: BilibiliSigning.httpsMediaURL(faceRaw)
+            anchorFaceURL: BilibiliSigning.httpsMediaURL(faceRaw),
+            liveStartedAt: liveStatus == 1 ? Self.liveStartDate(in: room, now: serverDate ?? .now) : nil
         )
+    }
+
+    static func liveStartDate(in room: JSONValue, now: Date) -> Date? {
+        if let timestamp = room["live_start_time"]?.int64Value, timestamp > 0 {
+            let start = Date(timeIntervalSince1970: TimeInterval(timestamp))
+            if start <= now { return start }
+        }
+        guard let text = room["live_time"]?.stringValue else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = ActivityParser.bilibiliTimeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        guard let start = formatter.date(from: text), start <= now else { return nil }
+        return start
     }
 
     // MARK: - x25Kn Watch Session Protocol

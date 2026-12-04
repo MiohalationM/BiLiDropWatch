@@ -17,13 +17,13 @@ enum AppMetadata {
     static var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "1.0.2"
+            .nilIfEmpty ?? "1.1.0"
     }
 
     static var currentBuild: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "3"
+            .nilIfEmpty ?? "8"
     }
 
     static var displayVersion: String {

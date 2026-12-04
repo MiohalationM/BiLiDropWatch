@@ -92,6 +92,17 @@ struct GuardDashboardView: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                    if let room = model.roomInfo, room.isLive, let startedAt = room.liveStartedAt {
+                        TimelineView(.periodic(from: startedAt, by: 60)) { context in
+                            let minutes = Int(max(0, context.date.timeIntervalSince(startedAt)) / 60)
+                            Label("已开播 \(minutes) 分钟", systemImage: "clock")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                    }
                 }
 
                 Spacer(minLength: 6)
@@ -704,6 +715,7 @@ struct GuardDashboardView: View {
         if stats.allClaimed { return "今日奖励已全部领完" }
         if stats.claimableCount > 0 { return "有 \(stats.claimableCount) 个奖励可领取" }
         if stats.allCompleted { return "观看时长已全部达标" }
+        if stats.target > 0 && !stats.hasConfirmedProgress { return "观看进度待同步" }
         if let remaining = stats.remaining, remaining > 0 {
             return "还差 \(ActivityParser.formatMinutes(remaining)) 分钟解锁下一档"
         }
@@ -715,11 +727,13 @@ struct GuardDashboardView: View {
     private func progressSubtitle(stats: OverallWatchProgress) -> String {
         if model.accounts.isEmpty { return "支持扫码登录或手动导入 Cookie" }
         var pieces: [String] = []
-        if stats.totalCount > 0 {
+        if stats.totalCount > 0 && (stats.hasConfirmedProgress || stats.allClaimed) {
             pieces.append("已领 \(stats.receivedCount) / \(stats.totalCount) 项奖励")
         }
         if stats.target > 0 {
-            if stats.allCompleted || stats.allClaimed {
+            if !stats.hasConfirmedProgress {
+                pieces.append("本场目标 \(ActivityParser.formatMinutes(stats.target)) 分钟")
+            } else if stats.allCompleted || stats.allClaimed {
                 pieces.append("累计 \(ActivityParser.formatMinutes(stats.current)) 分钟")
             } else {
                 pieces.append("已确认 \(ActivityParser.formatMinutes(stats.current)) / \(ActivityParser.formatMinutes(stats.target)) 分钟")
@@ -728,7 +742,7 @@ struct GuardDashboardView: View {
         if stats.allClaimed, case let .startGuard(remaining?) = model.heroActionState.primary {
             pieces.append("另有 \(remaining) 个参与账号待完成")
         } else if stats.allClaimed, model.heroActionState.primary != .completedResting, let next = model.nextUpcomingStage {
-            pieces.append("下一场 \(next.label) · \(next.formattedStartTime) 开放")
+            pieces.append("下一场 \(next.label) · \(next.formattedStartTime)")
         }
         if pieces.isEmpty {
             pieces.append("关闭窗口后仍可在菜单栏后台运行")
@@ -743,6 +757,7 @@ struct GuardDashboardView: View {
         let activeStage = model.activeSelectedStageGroup
         let tasks = model.displayedTasks
         let focused = model.currentFocusedGroup
+        let selectedAccountHasClaimableRewards = (model.selectedAccountSync?.claimableCount ?? 0) > 0
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 10) {
@@ -767,15 +782,28 @@ struct GuardDashboardView: View {
                         .dashboardActionButton()
                         .controlSize(.small)
                         .disabled(model.roomID == nil)
-                    Button(model.hasClaimableRewards ? "前往领取" : "活动页", action: model.openActivity)
+                    Button(selectedAccountHasClaimableRewards ? "前往领取" : "活动页", action: model.openActivity)
                         .dashboardActionButton(
-                            prominent: model.hasClaimableRewards,
-                            tint: model.hasClaimableRewards ? .orange : nil
+                            prominent: selectedAccountHasClaimableRewards,
+                            tint: selectedAccountHasClaimableRewards ? .orange : nil
                         )
                         .controlSize(.small)
                         .disabled(model.activityURL == nil)
 
                     Menu {
+                        if model.canSelectCurrentStage {
+                            Picker("当前场次", selection: Binding(
+                                get: { model.manualStageLabel },
+                                set: model.setCurrentStage
+                            )) {
+                                Text("自动判断").tag(String?.none)
+                                ForEach(stages) { stage in
+                                    Text(stage.label).tag(Optional(stage.label))
+                                }
+                            }
+                            .disabled(model.guarding)
+                            Divider()
+                        }
                         Button("手动指定活动页或任务 ID…") {
                             manualActivitySheetPresented = true
                         }
@@ -972,7 +1000,7 @@ private struct WatchProgressRing: View {
                         .font(.title2.bold())
                         .foregroundStyle(.green)
                 } else {
-                    Text(ActivityParser.formatMinutes(stats.current))
+                    Text(stats.hasConfirmedProgress || stats.target == 0 ? ActivityParser.formatMinutes(stats.current) : "—")
                         .font(.title2.bold().monospacedDigit())
                     if stats.target > 0 {
                         Text("/ \(ActivityParser.formatMinutes(stats.target))m")
@@ -988,7 +1016,9 @@ private struct WatchProgressRing: View {
         }
         .frame(width: 104, height: 104)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("挂宝累计进度 \(ActivityParser.formatMinutes(stats.current)) / \(ActivityParser.formatMinutes(stats.target)) 分钟")
+        .accessibilityLabel(stats.hasConfirmedProgress
+            ? "挂宝累计进度 \(ActivityParser.formatMinutes(stats.current)) / \(ActivityParser.formatMinutes(stats.target)) 分钟"
+            : "挂宝进度待同步")
     }
 }
 
@@ -1348,9 +1378,6 @@ private struct LootRewardTile: View {
             }
             return "观看 \(ActivityParser.formatMinutes(target)) 分钟"
         }
-        if let target = node.target, target > 0 {
-            return "观看 \(ActivityParser.formatMinutes(target)) 分钟"
-        }
         return "等待平台同步"
     }
 
@@ -1407,7 +1434,7 @@ private struct LootRewardTile: View {
                 .dashboardActionButton(prominent: true, tint: .orange)
                 .controlSize(.small)
                 .disabled(isClaiming)
-        } else if let remaining = node.remainingMinutes {
+        } else if node.current != nil, let remaining = node.remainingMinutes {
             if remaining <= 0 {
                 Text("待开放")
                     .font(.caption2)
