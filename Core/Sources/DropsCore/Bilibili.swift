@@ -129,7 +129,9 @@ public enum Bilibili {
     public static func discover(at url: URL) async throws -> [String] {
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await BilibiliNetworkRetry.run { [session, request] in
+            try await session.data(for: request)
+        }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let html = String(data: data, encoding: .utf8) else { throw BiliError.badResponse }
         let ids = discover(in: html)
@@ -240,16 +242,14 @@ public enum Bilibili {
         var request = URLRequest(url: components.url!, timeoutInterval: 15)
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await BilibiliNetworkRetry.run { [session, request] in
+            try await session.data(for: request)
+        }
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw BiliError.badResponse }
         if json["code"] as? Int == -101 { throw BiliError.signedOut }
         guard json["code"] as? Int == 0, let payload = json["data"] as? [String: Any] else { throw BiliError.badResponse }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        return (payload, response.value(forHTTPHeaderField: "Date").flatMap(formatter.date(from:)))
+        return (payload, response.value(forHTTPHeaderField: "Date").flatMap(BilibiliDateParsers.httpDate.date(from:)))
     }
 }
 

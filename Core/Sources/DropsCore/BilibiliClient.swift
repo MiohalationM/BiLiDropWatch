@@ -144,6 +144,55 @@ public enum BilibiliAPIError: LocalizedError, Sendable, Equatable {
     }
 }
 
+public enum BilibiliNetworkRetry: Sendable {
+    public static let defaultDelays: [TimeInterval] = [0.4, 1.2]
+
+    public static func isTransientTransportError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        switch URLError.Code(rawValue: nsError.code) {
+        case .secureConnectionFailed,
+             .timedOut,
+             .networkConnectionLost,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .resourceUnavailable,
+             .notConnectedToInternet:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func run<T: Sendable>(
+        delays: [TimeInterval] = defaultDelays,
+        sleep: @Sendable (TimeInterval) async throws -> Void = { seconds in
+            guard seconds > 0 else { return }
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        },
+        operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        var attempt = 0
+        while true {
+            do {
+                return try await operation()
+            } catch {
+                guard attempt < delays.count,
+                      !Task.isCancelled,
+                      isTransientTransportError(error) else {
+                    throw error
+                }
+                let delay = delays[attempt]
+                attempt += 1
+                try await sleep(delay)
+                if Task.isCancelled { throw CancellationError() }
+            }
+        }
+    }
+}
+
 public protocol BilibiliWatchClient: Sendable {
     func checkLogin() async throws -> LoginInfo
     func getRoomInfo(roomID: String) async throws -> RoomInfo
@@ -277,12 +326,7 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
             if start <= now { return start }
         }
         guard let text = room["live_time"]?.stringValue else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = ActivityParser.bilibiliTimeZone
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        guard let start = formatter.date(from: text), start <= now else { return nil }
+        guard let start = BilibiliDateParsers.beijingDateTime.date(from: text), start <= now else { return nil }
         return start
     }
 
@@ -385,7 +429,9 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
         var request = URLRequest(url: targetURL, timeoutInterval: 15)
         request.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await BilibiliNetworkRetry.run { [session, request] in
+            try await session.data(for: request)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw BilibiliAPIError.invalidResponse("活动页未返回有效响应")
         }
@@ -562,7 +608,7 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
             headers["Content-Length"] = "0"
 
             var payload: JSONValue?
-            for (idx, delayNs) in retryDelaysNs.enumerated() {
+            for delayNs in retryDelaysNs {
                 if delayNs > 0 {
                     try await Task.sleep(nanoseconds: delayNs)
                 }
@@ -576,10 +622,10 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
                     payload = decoded
                     break
                 } catch {
-                    lastError = error
-                    if idx == retryDelaysNs.count - 1 {
-                        if error is CancellationError { throw error }
+                    if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                        throw error
                     }
+                    lastError = error
                 }
             }
 
@@ -603,7 +649,10 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
     }
 
     private func getJSON(url: URL, headers: [String: String]? = nil) async throws -> (JSONValue, Date?) {
-        try await performJSONRequest(url: url, method: "GET", headers: headers ?? baseHeaders(), body: nil)
+        let resolvedHeaders = headers ?? baseHeaders()
+        return try await BilibiliNetworkRetry.run {
+            try await self.performJSONRequest(url: url, method: "GET", headers: resolvedHeaders, body: nil)
+        }
     }
 
     private func postAndDecodeAPI(url: URL, headers: [String: String], body: Data?) async throws -> JSONValue {
@@ -684,12 +733,39 @@ public actor LiveBilibiliClient: BilibiliWatchClient {
 
     private func parseServerDate(from response: HTTPURLResponse) -> Date? {
         guard let header = response.value(forHTTPHeaderField: "Date") else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        return formatter.date(from: header)
+        return BilibiliDateParsers.httpDate.date(from: header)
     }
+}
+
+final class LockedDateFormatter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let formatter: DateFormatter
+
+    init(dateFormat: String, timeZone: TimeZone) {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
+        df.timeZone = timeZone
+        df.dateFormat = dateFormat
+        self.formatter = df
+    }
+
+    func date(from string: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return formatter.date(from: string)
+    }
+}
+
+enum BilibiliDateParsers {
+    static let httpDate = LockedDateFormatter(
+        dateFormat: "EEE, dd MMM yyyy HH:mm:ss zzz",
+        timeZone: TimeZone(secondsFromGMT: 0)!
+    )
+    static let beijingDateTime = LockedDateFormatter(
+        dateFormat: "yyyy-MM-dd HH:mm:ss",
+        timeZone: ActivityParser.bilibiliTimeZone
+    )
 }
 
 private final class BilibiliRedirectGuard: NSObject, URLSessionTaskDelegate {

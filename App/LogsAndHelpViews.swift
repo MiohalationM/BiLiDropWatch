@@ -5,18 +5,44 @@ import SwiftUI
 struct LogsPane: View {
     let model: Workspace
     @State private var filter = "全部"
+    @State private var accountFilter = LogsPane.allAccountsTag
+    @State private var alertsOnly = false
     @State private var searchText = ""
+
+    private static let allAccountsTag = "全部账号"
+
+    private var accountNames: [String] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for name in model.accounts.map(\.displayName) + model.logs.compactMap(\.accountName)
+            where !name.isEmpty && seen.insert(name).inserted {
+            names.append(name)
+        }
+        return names
+    }
 
     private var displayed: [LogEntry] {
         let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return model.logs.filter { entry in
             (filter == "全部" || entry.category == filter)
-                && (keyword.isEmpty || entry.message.localizedCaseInsensitiveContains(keyword))
+                && (accountFilter == Self.allAccountsTag || entry.accountName == accountFilter)
+                && (!alertsOnly || Self.isAlert(entry))
+                && (keyword.isEmpty
+                    || entry.message.localizedCaseInsensitiveContains(keyword)
+                    || (entry.accountName?.localizedCaseInsensitiveContains(keyword) ?? false))
         }
     }
 
+    private static func isAlert(_ entry: LogEntry) -> Bool {
+        entry.level == "warning" || entry.level == "error"
+    }
+
+    private var alertCount: Int {
+        model.logs.reduce(0) { $0 + (Self.isAlert($1) ? 1 : 0) }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Picker("分类", selection: $filter) {
                     ForEach(["全部", "挂宝", "奖励", "领奖", "账号", "通知"], id: \.self) { Text($0) }
@@ -25,21 +51,17 @@ struct LogsPane: View {
                 .labelsHidden()
                 .frame(maxWidth: 380)
 
-                TextField("搜索日志…", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 220)
-
                 Spacer()
 
                 HStack(spacing: 8) {
                     Button("复制") {
-                        let content = displayed.map { "\($0.date.formatted()) [\($0.category)] \($0.message)" }
-                            .joined(separator: "\n")
+                        let content = displayed.map(Self.exportLine).joined(separator: "\n")
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(content, forType: .string)
                     }
                     .dashboardActionButton()
                     .disabled(displayed.isEmpty)
+                    .help("复制当前筛选结果")
 
                     Button("清空") { model.logs.removeAll() }
                         .dashboardActionButton()
@@ -47,29 +69,55 @@ struct LogsPane: View {
                 }
             }
 
+            HStack(spacing: 10) {
+                TextField("搜索日志…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
+
+                Picker("账号", selection: $accountFilter) {
+                    Text(Self.allAccountsTag).tag(Self.allAccountsTag)
+                    if !accountNames.isEmpty {
+                        Divider()
+                        ForEach(accountNames, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .help("按账号筛选日志")
+
+                Toggle(isOn: $alertsOnly) {
+                    Label(
+                        alertCount > 0 ? "仅看告警 (\(alertCount))" : "仅看告警",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                }
+                .toggleStyle(.button)
+                .controlSize(.regular)
+                .tint(.orange)
+                .help("只显示警告与错误级别的日志")
+
+                Spacer()
+
+                Text("\(displayed.count) 条")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
             if displayed.isEmpty {
-                ContentUnavailableView("暂无日志", systemImage: "list.bullet.rectangle")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .bentoCard(cornerRadius: 18)
+                ContentUnavailableView(
+                    model.logs.isEmpty ? "暂无日志" : "当前筛选下暂无日志",
+                    systemImage: alertsOnly ? "checkmark.shield" : "list.bullet.rectangle"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .bentoCard(cornerRadius: 18)
             } else {
                 List(displayed.reversed()) { entry in
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Text(entry.date.formatted(date: .omitted, time: .standard))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Text(entry.category)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                            .foregroundStyle(.secondary)
-                        Text(entry.message)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                        Spacer(minLength: 0)
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                    logRow(entry)
+                        .listRowBackground(Self.levelColor(entry.level).map { $0.opacity(0.06) } ?? Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
@@ -80,6 +128,62 @@ struct LogsPane: View {
         .padding(.horizontal, 24)
         .padding(.top, 18)
         .padding(.bottom, 24)
+        .onChange(of: accountNames) { _, names in
+            if accountFilter != Self.allAccountsTag && !names.contains(accountFilter) {
+                accountFilter = Self.allAccountsTag
+            }
+        }
+    }
+
+    private func logRow(_ entry: LogEntry) -> some View {
+        let tint = Self.levelColor(entry.level)
+        return HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(entry.date.formatted(date: .omitted, time: .standard))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            if let tint {
+                Image(systemName: entry.level == "error" ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(tint)
+                    .accessibilityLabel(entry.level == "error" ? "错误" : "警告")
+            }
+            Text(entry.category)
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .foregroundStyle(.secondary)
+            if let name = entry.accountName, !name.isEmpty {
+                Text(name)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+            }
+            Text(entry.message)
+                .font(.callout)
+                .foregroundStyle(tint ?? Color.primary)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private static func levelColor(_ level: String) -> Color? {
+        switch level {
+        case "error": .red
+        case "warning": .orange
+        default: nil
+        }
+    }
+
+    private static func exportLine(_ entry: LogEntry) -> String {
+        var parts = ["\(entry.date.formatted())", "[\(entry.category)]"]
+        if entry.level != "info" { parts.append("[\(entry.level)]") }
+        if let name = entry.accountName, !name.isEmpty { parts.append("[\(name)]") }
+        parts.append(entry.message)
+        return parts.joined(separator: " ")
     }
 }
 
@@ -99,29 +203,48 @@ struct HelpSheet: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("1. 登录账号").font(.headline)
-                        Text("前往「账号」页点击「扫码登录」，使用手机 B 站 App 扫码即可安全保存登录凭据；也可以手动导入 Cookie。")
-                            .foregroundStyle(.secondary)
-                    }
+                    helpSection(
+                        "1. 登录账号",
+                        "前往「账号」页点击「扫码登录」，使用手机 B 站 App 扫码即可安全保存登录凭据；也可以手动导入 Cookie。启动时会自动校验各账号登录状态。"
+                    )
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("2. 后台挂宝与菜单栏常驻").font(.headline)
-                        Text("确认直播间号和并发路数（1–\(WatchOptions.maxWatchThreads) 路）后点击「开始挂宝」。挂宝期间关闭主窗口不会中断，可通过顶部菜单栏随时查看剩余分钟数、领奖或停止。")
-                            .foregroundStyle(.secondary)
-                    }
+                    helpSection(
+                        "2. 后台挂宝、多号并发与菜单栏常驻",
+                        "确认直播间号和并发路数（1–\(WatchOptions.maxWatchThreads) 路）后点击「开始挂宝」。多账号并行时，并发路数为每个参与账号单独配置（N 个账号 × 每号 M 路）。关闭主窗口不会中断挂宝，可通过菜单栏随时查看进度、预计剩余时间、领奖或停止。"
+                    )
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("3. 自动领奖与自动停止").font(.headline)
-                        Text("默认开启「自动领奖」和「领完自动停止」：全部观看任务达标后会自动按顺序领取奖励，领完后自动停止后台连接以节省电量。")
-                            .foregroundStyle(.secondary)
-                    }
+                    helpSection(
+                        "3. 自动等待开播",
+                        "直播间未开播时，点击「等待开播」即可在后台定时检测开播状态，开播后立即自动启动全部通道；中途下播会暂停通道并保留已累计进度，重新开播后自动续挂。断网或 Mac 睡眠唤醒后也会自动重连。"
+                    )
+
+                    helpSection(
+                        "4. 自动领奖与领完自动停止",
+                        "开启「自动领奖」后，每档观看时长一达标就会立即领取，避免限量奖励被领完。开启「领完自动停止」后，先领完的账号会单独停止，其余账号继续挂宝。"
+                    )
+
+                    helpSection(
+                        "5. 挂宝中实时增减账号",
+                        "挂宝期间可在「账号」页或参与账号选择中直接勾选/取消账号，立即加入或停止该号；右键参与账号进度条可切换查看、仅领该号奖励、停止或加入挂宝。账号登录过期后重新登录，会自动接回当前挂宝，不影响其他账号。"
+                    )
+
+                    helpSection(
+                        "6. 直播间独立配置与下场自动开始",
+                        "手动指定的活动页或任务 ID 会按直播间分别保存，切换直播间时自动恢复，互不干扰；常用直播间可在切换列表中置顶。当前场次领完后，可打开「下场自动开始」，下一场开放时自动刷新并开始挂宝（未开播则自动等待开播）。"
+                    )
+
+                    helpSection(
+                        "7. 通知与日志",
+                        "点击工具栏铃铛可开启系统通知，并分别选择开播启动、奖励领取、账号异常提醒。「日志」页支持按账号筛选和「仅看告警」，警告与错误会以橙色/红色标出。"
+                    )
 
                     Divider()
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("常见问题").font(.headline)
-                        Text("• 多路并发有什么作用？可快速追平直播间已释放的掉落时长；追平后 B 站仍按直播实际播放速度累计。")
+                        Text("• 多路并发有什么作用？单号多路可快速追平直播间已释放的掉落时长；多账号并行时每个账号各自开启 M 路（共 N × M 路），互不抢占进度，追平后仍按直播实际播放速度累计。")
+                            .foregroundStyle(.secondary)
+                        Text("• 多账号进度不一致怎么处理？开启「领完自动停止」后，已领完的账号会在开始时自动跳过或在途中单独停止；点击主界面参与账号进度条可随时切换查看任意账号的奖励明细。")
                             .foregroundStyle(.secondary)
                         Text("• 找不到活动任务怎么办？可点击「掉宝奖励」右上角「…」手动指定官方活动页链接或任务 ID，再点击「重新识别」。")
                             .foregroundStyle(.secondary)
@@ -130,7 +253,16 @@ struct HelpSheet: View {
                 .padding(20)
             }
         }
-        .frame(width: 560, height: 440)
+        .frame(width: 580, height: 560)
+    }
+
+    private func helpSection(_ title: String, _ body: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            Text(body)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 

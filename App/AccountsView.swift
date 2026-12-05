@@ -12,8 +12,15 @@ struct AccountsView: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 10) {
-                    Text("B 站账号")
-                        .font(.title2.bold())
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("B 站账号")
+                            .font(.title2.bold())
+                        if model.guarding {
+                            Label("挂宝进行中 · 勾选或取消「参与挂宝」即可实时加入或停止该号", systemImage: "bolt.horizontal.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     HStack(spacing: 8) {
                         Button("打开登录页") { model.openLoginInBrowser() }
@@ -86,6 +93,8 @@ struct AccountsView: View {
 
     private func accountCard(for account: Account) -> some View {
         let health = model.cookieHealthByID[account.id]
+        let needsLogin = model.accountsNeedingLogin.contains(account.id)
+        let activelyGuarding = model.isAccountActivelyGuarding(account.id)
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
@@ -100,6 +109,15 @@ struct AccountsView: View {
                             .background(Color.orange.opacity(0.16), in: Capsule())
                             .foregroundStyle(.orange)
                     }
+                    if activelyGuarding {
+                        let liveBadge = activeGuardBadge
+                        Label(liveBadge.text, systemImage: liveBadge.symbol)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(liveBadge.color.opacity(0.14), in: Capsule())
+                            .foregroundStyle(liveBadge.color)
+                    }
                 }
                 Text("UID \(account.id) · \(syncStatus(for: account.id))")
                     .font(.caption.monospacedDigit())
@@ -108,7 +126,12 @@ struct AccountsView: View {
 
             Spacer()
 
-            if let health, !health.isComplete, !model.guarding {
+            if needsLogin {
+                Button("重新登录") { model.beginLogin(replacing: account.id) }
+                    .dashboardActionButton(prominent: true, tint: .orange)
+                    .controlSize(.small)
+                    .help(model.guarding ? "重新登录后会自动接回当前挂宝" : "扫码重新登录该账号")
+            } else if let health, !health.isComplete {
                 Button("重新扫码") { model.beginLogin(replacing: account.id) }
                     .dashboardActionButton(prominent: true, tint: .orange)
                     .controlSize(.small)
@@ -120,7 +143,7 @@ struct AccountsView: View {
             ))
             .toggleStyle(.checkbox)
             .fixedSize()
-            .disabled(model.guarding)
+            .help(model.guarding ? "挂宝中勾选立即加入，取消勾选立即停止该号" : "勾选后参与下一次挂宝")
 
             if model.selectedID == account.id {
                 Text("当前查看")
@@ -139,6 +162,15 @@ struct AccountsView: View {
                 Button("验证登录") { model.verify(account) }
                     .disabled(model.statusByID[account.id] == "验证中")
                 Button("重新登录") { model.beginLogin(replacing: account.id) }
+                if model.guarding {
+                    Divider()
+                    if activelyGuarding {
+                        Button("停止该号挂宝") { model.stopGuardingAccount(account.id) }
+                    } else if !needsLogin {
+                        Button("加入当前挂宝") { model.joinGuardingAccount(account.id) }
+                    }
+                }
+                Divider()
                 Button("修改备注") { alias = account.alias; editing = account }
                 Button("移除账号", role: .destructive) { deleting = account }
             } label: {
@@ -180,20 +212,23 @@ struct AccountsView: View {
         }
     }
 
+    private var activeGuardBadge: (text: String, symbol: String, color: Color) {
+        if model.uiNetworkOffline { return ("网络断开", "wifi.slash", .orange) }
+        if model.uiIsWaitingForLive { return ("等待开播", "moon.stars", .indigo) }
+        return ("挂宝中", "dot.radiowaves.left.and.right", .green)
+    }
+
     private func syncStatus(for uid: Int64) -> String {
-        if model.guarding, let summary = model.telemetry.accountSummaries[uid] {
-            return summary
+        let quick = model.accountQuickSummary(for: uid)
+        if model.guarding,
+           let live = model.telemetry.accountSummaries[uid],
+           quick != "已自动停止",
+           quick != "登录已过期",
+           quick != live,
+           (live.hasPrefix("在线 ") || live == "等待开播" || live == "网络已断开") {
+            return "\(quick) · \(live)"
         }
-        if let sync = model.accountSync[uid] {
-            if sync.syncing { return "正在同步奖励进度…" }
-            if let issue = sync.issue { return issue }
-            if let date = sync.lastSync {
-                let ready = sync.claimableCount
-                let time = date.formatted(date: .omitted, time: .shortened)
-                return ready > 0 ? "\(time) 更新 · \(ready) 项可领" : "\(time) 更新"
-            }
-        }
-        return model.syncedAccounts.contains(uid) ? "已勾选参与挂宝" : "未参与挂宝"
+        return quick
     }
 }
 

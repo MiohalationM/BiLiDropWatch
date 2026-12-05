@@ -616,7 +616,11 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
 
     await activeWatcher.start()
-    try await Task.sleep(nanoseconds: 80_000_000)
+    for _ in 0..<200 {
+        let count = await backend.calls.filter { $0.hasPrefix("r1:") }.count
+        if count >= 5 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     await activeWatcher.stop()
     _ = await activeWatcher.waitForStop(timeout: 1.0)
 
@@ -643,7 +647,12 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
         sleep: { _ in try await Task.sleep(nanoseconds: 5_000_000) }
     )
     await watcher.start()
-    try await Task.sleep(nanoseconds: 50_000_000)
+    for _ in 0..<200 {
+        let entered = await backend.calls.contains("route:roomEntryAction")
+        let failed = await watcher.snapshot(includeWorkers: false).failedCount >= 1
+        if entered && failed { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     await watcher.stop()
     _ = await watcher.waitForStop(timeout: 1.0)
 
@@ -663,8 +672,12 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
 
     await watcher.start()
-    try await Task.sleep(nanoseconds: 70_000_000)
-    let degradedSnap = await watcher.snapshot()
+    var degradedSnap = await watcher.snapshot()
+    for _ in 0..<200 {
+        degradedSnap = await watcher.snapshot()
+        if degradedSnap.taskMonitorDegraded && degradedSnap.heartbeatCount > 0 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     #expect(degradedSnap.taskMonitorDegraded == true)
     #expect(degradedSnap.heartbeatCount > 0)
 
@@ -673,8 +686,12 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     await backend.setActivityNodes([
         ActivityTaskNode(id: "cp1", parentTaskID: "p1", taskName: "观看直播", current: 10, target: 60, taskStatus: 1, groupLabel: "12月2日")
     ])
-    try await Task.sleep(nanoseconds: 50_000_000)
-    let recoveredSnap = await watcher.snapshot()
+    var recoveredSnap = await watcher.snapshot()
+    for _ in 0..<200 {
+        recoveredSnap = await watcher.snapshot()
+        if !recoveredSnap.taskMonitorDegraded && recoveredSnap.focusedGroup?.nodes.first?.current == 10 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     await watcher.stop()
     _ = await watcher.waitForStop(timeout: 1.0)
 
@@ -697,26 +714,39 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
 
     await watcher.start()
-    try await Task.sleep(nanoseconds: 40_000_000)
+    for _ in 0..<200 {
+        let initial = await watcher.snapshot(includeWorkers: false)
+        if initial.lastTaskSync != nil && initial.focusedGroup?.nodes.first?.current == 10 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
 
     // Advance virtual clock by 60s and increase progress from 10 -> 15 (5.0x)
     clock.advance(by: 60)
     await backend.setActivityNodes([
         ActivityTaskNode(id: "cp-1", parentTaskID: "p1", taskName: "观看直播", current: 15, target: 60, taskStatus: 1, groupLabel: "12月2日")
     ])
-    try await Task.sleep(nanoseconds: 30_000_000)
-    let snap1 = await watcher.snapshot()
+    var snap1 = await watcher.snapshot()
+    for _ in 0..<200 {
+        snap1 = await watcher.snapshot()
+        if snap1.serverCreditRate != nil && snap1.focusedGroup?.nodes.first?.current == 15 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     #expect(snap1.serverCreditRate != nil)
     if let rate = snap1.serverCreditRate {
         #expect(abs(rate - 5.0) < 0.05)
     }
 
     // Transient 0 dip must NOT drop confirmed progress or pollute rate
+    let syncsBeforeDip = await backend.calls.filter { $0 == "main:totalv2" }.count
     clock.advance(by: 30)
     await backend.setActivityNodes([
         ActivityTaskNode(id: "cp-1", parentTaskID: "p1", taskName: "观看直播", current: 0, target: 60, taskStatus: 1, groupLabel: "12月2日")
     ])
-    try await Task.sleep(nanoseconds: 30_000_000)
+    for _ in 0..<200 {
+        let syncsNow = await backend.calls.filter { $0 == "main:totalv2" }.count
+        if syncsNow > syncsBeforeDip { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     let snap2 = await watcher.snapshot()
     await watcher.stop()
     _ = await watcher.waitForStop(timeout: 1.0)
@@ -806,7 +836,10 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
 
     await watcher.start()
-    try await Task.sleep(nanoseconds: 50_000_000)
+    for _ in 0..<200 {
+        if await watcher.snapshot(includeWorkers: false).lastTaskSync != nil { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     let before = await backend.calls
     #expect(!before.contains("main:claimActivity:cp-60"))
 
@@ -833,7 +866,10 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
 
     await watcher.start()
-    try await Task.sleep(nanoseconds: 50_000_000)
+    for _ in 0..<200 {
+        if await watcher.snapshot(includeWorkers: false).lastTaskSync != nil { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     // Should NOT claim cp-60 while cp-120 is still pending!
     let callsWhilePending = await backend.calls
     #expect(!callsWhilePending.contains("main:claimActivity:cp-60"))
@@ -849,7 +885,12 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
         ActivityTaskNode(id: "cp-120", parentTaskID: "p1", taskName: "观看直播", current: 120, target: 120, taskStatus: 2, groupLabel: "12月2日"),
     ])
 
-    try await Task.sleep(nanoseconds: 90_000_000)
+    for _ in 0..<200 {
+        let claimed180 = await backend.calls.contains("main:claimActivity:cp-180")
+        let summaryReady = await watcher.snapshot(includeWorkers: false).lastClaimSummary != nil
+        if claimed180 && summaryReady { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     await watcher.awaitClaimForTest()
     let snap = await watcher.snapshot()
     await watcher.stop()
@@ -880,9 +921,12 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     #expect(await multi.childCount == 2)
     await multi.start()
     await multi.awaitStartForTest()
-    try await Task.sleep(nanoseconds: 60_000_000)
-
-    let snap = await multi.snapshot()
+    var snap = await multi.snapshot()
+    for _ in 0..<200 {
+        snap = await multi.snapshot()
+        if snap.accounts.count == 2 && snap.totalAccepted == 5 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     #expect(snap.accounts.count == 2)
     #expect(snap.totalConfiguredRoutes == 5)
     #expect(snap.totalAccepted == 5)
@@ -1474,7 +1518,10 @@ func singleAndBatchClaimsShareOneSlotPerAccount(singleFirst: Bool) async {
     #expect(routeFactoryCount.current() == 0)
 
     await backend.setRoomIsLive(true)
-    try await Task.sleep(nanoseconds: 50_000_000)
+    for _ in 0..<100 {
+        if routeFactoryCount.current() >= 1 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     // Once room goes live, route clients are allocated lazily.
     #expect(routeFactoryCount.current() >= 1)
 

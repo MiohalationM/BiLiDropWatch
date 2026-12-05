@@ -269,7 +269,7 @@ final class LoginFlow: NSObject, WKHTTPCookieStoreObserver {
         verification = Task {
             defer {
                 verification = nil
-                if changedWhileVerifying {
+                if changedWhileVerifying && !completed {
                     changedWhileVerifying = false
                     check()
                 }
@@ -285,6 +285,7 @@ final class LoginFlow: NSObject, WKHTTPCookieStoreObserver {
                 guard !Task.isCancelled, !completed else { return }
                 try await onSuccess?(account, values)
                 completed = true
+                site.cookies.remove(self)
             } catch {
                 guard !Task.isCancelled else { return }
                 status = error.localizedDescription

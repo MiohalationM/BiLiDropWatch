@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import DropsCore
 import SwiftUI
 import UserNotifications
@@ -52,11 +53,49 @@ struct OverallWatchProgress: Equatable {
     )
 }
 
-struct LogEntry: Identifiable {
+struct LogEntry: Identifiable, Sendable {
     let id = UUID()
     let date = Date()
     let category: String
     let message: String
+    let level: String
+    let accountID: Int64?
+    let accountName: String?
+
+    init(
+        category: String,
+        message: String,
+        level: String = "info",
+        accountID: Int64? = nil,
+        accountName: String? = nil
+    ) {
+        self.category = category
+        self.message = message
+        self.level = level
+        self.accountID = accountID
+        self.accountName = accountName
+    }
+}
+
+struct LastSessionSummary: Equatable, Sendable {
+    let roomScopeKey: String
+    let averageRate: Double
+    let rateRange: ClosedRange<Double>?
+    let activeMinutes: Double
+    let accountCount: Int
+    let completedAllRewards: Bool
+    let finishedAt: Date
+
+    var formattedRateText: String {
+        String(format: "本轮均 %.1fx", averageRate)
+    }
+
+    var formattedSentenceText: String {
+        if let range = rateRange, accountCount > 1, range.upperBound - range.lowerBound >= 0.15 {
+            return String(format: "本轮平均约 %.1fx（各号 %.1f–%.1fx）", averageRate, range.lowerBound, range.upperBound)
+        }
+        return String(format: "本轮平均约 %.1fx", averageRate)
+    }
 }
 
 /// High-frequency watch-session telemetry isolated in its own `@Observable` so 1s heartbeats never re-render the rewards grid.
@@ -64,32 +103,113 @@ struct LogEntry: Identifiable {
 final class GuardTelemetryModel {
     var totalAccepted: Int = 0
     var totalConfiguredRoutes: Int = 0
+    var activeAccountCount: Int = 0
+    var perAccountConfiguredRoutes: Int? = nil
+    var expiredAccountCount: Int = 0
     var networkBadgeText: String = "准备中"
     var summaryText: String = ""
     var maxLocalElapsedMinutes: Double = 0
+    var maxActiveWatchMinutes: Double = 0
     var anyTaskMonitorDegraded: Bool = false
     var hasWorkers: Bool = false
+    var isWaitingForLive: Bool = false
+    var lastRoomCheckAt: Date? = nil
+    var networkOffline: Bool = false
+    var averageServerCreditRate: Double? = nil
+    var sessionAverageCreditRate: Double? = nil
+    var sessionAverageCreditRateRange: ClosedRange<Double>? = nil
     var accountSummaries: [Int64: String] = [:]
 
-    func apply(_ snap: MultiAccountWatchSnapshot) {
+    var formattedSessionAverageTileDetail: String? {
+        guard let avg = sessionAverageCreditRate, avg > 0 else { return nil }
+        return String(format: "本轮均 %.1fx", avg)
+    }
+
+    var formattedSessionAverageTooltip: String? {
+        guard let avg = sessionAverageCreditRate, avg > 0 else { return nil }
+        if let range = sessionAverageCreditRateRange,
+           range.upperBound - range.lowerBound >= 0.15 {
+            return String(format: "当前为近 3 分钟实时速度；本轮整体平均 %.1fx（各号 %.1f–%.1fx，已排除等待开播与断网时长）", avg, range.lowerBound, range.upperBound)
+        }
+        return String(format: "当前为近 3 分钟实时速度；本轮整体平均 %.1fx（已排除等待开播与断网时长）", avg)
+    }
+
+    func seedConfigured(
+        accountCount: Int,
+        perAccountThreads: Int,
+        isWaitingForLive: Bool = false,
+        networkOffline: Bool = false
+    ) {
+        let safeCount = max(0, accountCount)
+        let safeThreads = max(1, perAccountThreads)
+        let total = safeCount * safeThreads
+        if totalConfiguredRoutes != total { totalConfiguredRoutes = total }
+        if activeAccountCount != safeCount { activeAccountCount = safeCount }
+        let perAccount: Int? = safeCount > 0 ? safeThreads : nil
+        if perAccountConfiguredRoutes != perAccount { perAccountConfiguredRoutes = perAccount }
+        if expiredAccountCount != 0 { expiredAccountCount = 0 }
+        if self.isWaitingForLive != isWaitingForLive { self.isWaitingForLive = isWaitingForLive }
+        if self.networkOffline != networkOffline { self.networkOffline = networkOffline }
+        if networkOffline {
+            if networkBadgeText != "网络已断开" { networkBadgeText = "网络已断开" }
+            if summaryText != "网络已断开，等待恢复后自动重连" { summaryText = "网络已断开，等待恢复后自动重连" }
+        } else if isWaitingForLive {
+            if networkBadgeText != "等待开播" { networkBadgeText = "等待开播" }
+        }
+    }
+
+    func apply(_ snap: MultiAccountWatchSnapshot, preserveWaitingForLive: Bool = false) {
         if totalAccepted != snap.totalAccepted { totalAccepted = snap.totalAccepted }
         if totalConfiguredRoutes != snap.totalConfiguredRoutes { totalConfiguredRoutes = snap.totalConfiguredRoutes }
-        if networkBadgeText != snap.networkBadgeText { networkBadgeText = snap.networkBadgeText }
+        if activeAccountCount != snap.activeAccountCount { activeAccountCount = snap.activeAccountCount }
+        if perAccountConfiguredRoutes != snap.perAccountConfiguredRoutes { perAccountConfiguredRoutes = snap.perAccountConfiguredRoutes }
+        if expiredAccountCount != snap.expiredAccountCount { expiredAccountCount = snap.expiredAccountCount }
+        let effectiveWaiting = snap.isWaitingForLive || preserveWaitingForLive
+        let effectiveBadge = (preserveWaitingForLive && !snap.networkOffline && snap.totalAccepted == 0)
+            ? "等待开播"
+            : snap.networkBadgeText
+        if networkBadgeText != effectiveBadge { networkBadgeText = effectiveBadge }
         if summaryText != snap.summaryText { summaryText = snap.summaryText }
         let roundedElapsed = (snap.maxLocalElapsedMinutes * 10).rounded() / 10
         if maxLocalElapsedMinutes != roundedElapsed { maxLocalElapsedMinutes = roundedElapsed }
+        let roundedActive = (snap.maxActiveWatchMinutes * 10).rounded() / 10
+        if maxActiveWatchMinutes != roundedActive { maxActiveWatchMinutes = roundedActive }
         if anyTaskMonitorDegraded != snap.anyTaskMonitorDegraded { anyTaskMonitorDegraded = snap.anyTaskMonitorDegraded }
         let workersPresent = snap.totalConfiguredRoutes > 0 || !snap.accounts.isEmpty
         if hasWorkers != workersPresent { hasWorkers = workersPresent }
+        if isWaitingForLive != effectiveWaiting { isWaitingForLive = effectiveWaiting }
+        if lastRoomCheckAt != snap.lastRoomCheckAt { lastRoomCheckAt = snap.lastRoomCheckAt }
+        if networkOffline != snap.networkOffline { networkOffline = snap.networkOffline }
+        if averageServerCreditRate != snap.averageServerCreditRate { averageServerCreditRate = snap.averageServerCreditRate }
+        if sessionAverageCreditRate != snap.sessionAverageCreditRate { sessionAverageCreditRate = snap.sessionAverageCreditRate }
+        if sessionAverageCreditRateRange != snap.sessionAverageCreditRateRange { sessionAverageCreditRateRange = snap.sessionAverageCreditRateRange }
 
         var nextSummaries: [Int64: String] = [:]
         nextSummaries.reserveCapacity(snap.accounts.count)
         for acc in snap.accounts {
+            if acc.loginExpired {
+                nextSummaries[acc.accountID] = "登录已过期"
+                continue
+            }
+            if acc.networkOffline {
+                nextSummaries[acc.accountID] = "网络已断开"
+                continue
+            }
+            if acc.isWaitingForLive {
+                nextSummaries[acc.accountID] = "等待开播"
+                continue
+            }
             let ready = acc.allTasks.filter { !$0.isUtilityTimer && $0.isClaimable }.count
             if ready > 0 {
                 nextSummaries[acc.accountID] = "挂宝中 · \(ready) 项可领"
             } else if let rate = acc.serverCreditRate, rate > 0 {
-                nextSummaries[acc.accountID] = String(format: "在线 %d/%d · %.1fx", acc.acceptedCount, acc.configuredThreads, rate)
+                if let avg = acc.sessionAverageCreditRate, avg > 0, abs(avg - rate) >= 0.05 {
+                    nextSummaries[acc.accountID] = String(format: "在线 %d/%d · %.1fx（均 %.1fx）", acc.acceptedCount, acc.configuredThreads, rate, avg)
+                } else {
+                    nextSummaries[acc.accountID] = String(format: "在线 %d/%d · %.1fx", acc.acceptedCount, acc.configuredThreads, rate)
+                }
+            } else if let avg = acc.sessionAverageCreditRate, avg > 0 {
+                nextSummaries[acc.accountID] = String(format: "在线 %d/%d · 均 %.1fx", acc.acceptedCount, acc.configuredThreads, avg)
             } else {
                 nextSummaries[acc.accountID] = "在线 \(acc.acceptedCount)/\(acc.configuredThreads)"
             }
@@ -100,11 +220,21 @@ final class GuardTelemetryModel {
     func reset() {
         if totalAccepted != 0 { totalAccepted = 0 }
         if totalConfiguredRoutes != 0 { totalConfiguredRoutes = 0 }
+        if activeAccountCount != 0 { activeAccountCount = 0 }
+        if perAccountConfiguredRoutes != nil { perAccountConfiguredRoutes = nil }
+        if expiredAccountCount != 0 { expiredAccountCount = 0 }
         if networkBadgeText != "准备中" { networkBadgeText = "准备中" }
         if !summaryText.isEmpty { summaryText = "" }
         if maxLocalElapsedMinutes != 0 { maxLocalElapsedMinutes = 0 }
+        if maxActiveWatchMinutes != 0 { maxActiveWatchMinutes = 0 }
         if anyTaskMonitorDegraded { anyTaskMonitorDegraded = false }
         if hasWorkers { hasWorkers = false }
+        if isWaitingForLive { isWaitingForLive = false }
+        if lastRoomCheckAt != nil { lastRoomCheckAt = nil }
+        if networkOffline { networkOffline = false }
+        if averageServerCreditRate != nil { averageServerCreditRate = nil }
+        if sessionAverageCreditRate != nil { sessionAverageCreditRate = nil }
+        if sessionAverageCreditRateRange != nil { sessionAverageCreditRateRange = nil }
         if !accountSummaries.isEmpty { accountSummaries = [:] }
     }
 }
@@ -114,6 +244,7 @@ struct AccountSync: Equatable {
     var focusedGroup: FocusedTaskGroup?
     var roomScopeKey: String = ""
     var lastSync: Date?
+    var lastAttemptAt: Date?
     var issue: String?
     var syncing = false
     var claiming = false
@@ -169,16 +300,18 @@ struct AccountSync: Equatable {
 
 @MainActor @Observable
 final class Workspace {
+    @ObservationIgnored private var isInitializing = true
     var page: SectionPage? = .activity
     var accounts: [Account] = []
-    var selectedID: Int64? { didSet { if selectedID != oldValue { switchAccount() } } }
-    var roomInput = Bilibili.defaultRoom { didSet { prefs.set(roomInput, forKey: "room") } }
-    private(set) var taskInput = "" { didSet { prefs.set(taskInput, forKey: "taskIDs") } }
-    private(set) var activityInput = "" { didSet { prefs.set(activityInput, forKey: "activityURL") } }
+    var selectedID: Int64? { didSet { if !isInitializing, selectedID != oldValue { switchAccount() } } }
+    var roomInput = Bilibili.defaultRoom { didSet { if !isInitializing { prefs.set(roomInput, forKey: "room") } } }
+    private(set) var taskInput = "" { didSet { if !isInitializing { prefs.set(taskInput, forKey: "taskIDs") } } }
+    private(set) var activityInput = "" { didSet { if !isInitializing { prefs.set(activityInput, forKey: "activityURL") } } }
     private let defaultPollSeconds = 10
-    var watchThreads = 1 { didSet { prefs.set(watchThreads, forKey: "watchThreads") } }
+    var watchThreads = 1 { didSet { if !isInitializing { prefs.set(watchThreads, forKey: "watchThreads") } } }
     var autoClaim = true {
         didSet {
+            guard !isInitializing else { return }
             prefs.set(autoClaim, forKey: "autoClaim")
             if let watcher = multiWatcher {
                 let enabled = autoClaim
@@ -186,16 +319,37 @@ final class Workspace {
             }
         }
     }
-    var localNotifications = false { didSet { prefs.set(localNotifications, forKey: "localNotifications") } }
-    var autoStopWhenCompleted = true { didSet { prefs.set(autoStopWhenCompleted, forKey: "autoStopWhenCompleted") } }
+    private let autoClaimPolicy: AutoClaimPolicy = .immediate
+    var notificationPrefs = NotificationPreferences() {
+        didSet {
+            guard !isInitializing else { return }
+            let enabledTurnedOn = notificationPrefs.enabled && !oldValue.enabled
+            notificationPrefs.save(to: prefs)
+            if enabledTurnedOn {
+                requestNotificationAuthorization()
+            }
+        }
+    }
+    var autoStopWhenCompleted = true { didSet { if !isInitializing { prefs.set(autoStopWhenCompleted, forKey: "autoStopWhenCompleted") } } }
+    var autoStartNextStage = false {
+        didSet {
+            guard !isInitializing else { return }
+            prefs.set(autoStartNextStage, forKey: "autoStartNextStage")
+            scheduleNextStageAutoStart()
+        }
+    }
 
     var roomInfo: RoomInfo?
     var recentRooms: [RecentRoom] = []
+    private(set) var roomProfiles: [String: RoomActivityProfile] = [:]
+    private(set) var isNetworkOffline = false
     var syncedAccounts: Set<Int64> = []
     var accountSync: [Int64: AccountSync] = [:]
     var cookieHealthByID: [Int64: CookieHealth] = [:]
     var guarding = false
+    var isMainWindowVisible = true
     let telemetry = GuardTelemetryModel()
+    private(set) var lastSessionSummary: LastSessionSummary?
     var selectedRewardStage: String? = nil
     private var manualStageSelection: (scope: String, label: String)?
     var oneShotClaiming = false
@@ -228,15 +382,47 @@ final class Workspace {
     var accountsNeedingLogin: Set<Int64> = []
 
     private let prefs = UserDefaults.standard
+    private let networkMonitor = NetworkPathMonitor()
+    private let wakeObserver = SystemWakeObserver()
     private var multiWatcher: MultiAccountWatcher?
     private var activeGuardAccountIDs: Set<Int64> = []
+    private var activeGuardRoomID: String?
+    private var activeGuardActivityURL: URL?
+    private var activeGuardManualTaskIDs: [String] = []
+    private var activeGuardStageLabel: String?
+    private var activeGuardThreads: Int = 1
+    private var accountGuardMutationTasks: [Int64: Task<Void, Never>] = [:]
+    private var accountGuardMutationTokens: [Int64: UInt64] = [:]
+    private(set) var completedInSessionAccountIDs: Set<Int64> = []
+    private var guardSnapshotsByID: [Int64: AccountWatchSnapshot] = [:]
     private var guardSessionToken: UInt64 = 0
     private var startGuardTask: Task<Void, Never>?
     private var sleepActivity: NSObjectProtocol?
-    private var consecutiveAllClaimedPolls = 0
+    private var consecutiveCompletedPollsByAccount: [Int64: Int] = [:]
     private var sessionSuppressAutoStop = false
+    private struct ArmedNextStage: Equatable {
+        let scopeKey: String
+        let label: String
+        let startTimestamp: TimeInterval
+
+        var targetDate: Date { Date(timeIntervalSince1970: startTimestamp + 5.0) }
+        var key: String { "\(scopeKey)|\(label)|\(Int(startTimestamp))" }
+    }
+
     private var snapshotPollTask: Task<Void, Never>?
+    private var backgroundMemoryTrimTask: Task<Void, Never>?
+    private var nextStageAutoStartTask: Task<Void, Never>?
+    private var armedNextStage: ArmedNextStage?
+    private var executingArmedNextStageKey: String?
+    private var cookieHealthRefreshToken: UInt64 = 0
+    @ObservationIgnored private var cookieHealthTransientFailedIDs: Set<Int64> = []
     private var refreshTask: Task<Void, Never>?
+    private var refreshToken: UInt64 = 0
+    @ObservationIgnored private var pendingRefreshAfterCurrent = false
+    @ObservationIgnored private var inFlightRefreshAccountIDs: Set<Int64> = []
+    @ObservationIgnored private var inFlightRefreshScopeKey: String = ""
+    @ObservationIgnored private var idleRefreshRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var idleRefreshRetryAttempt = 0
     private var loadTask: Task<Void, Never>?
     private var mediaMonitor: Task<Void, Never>?
     private var discoveredAt: Date?
@@ -247,11 +433,36 @@ final class Workspace {
     private var refreshedTaskIDs: [String] = []
 
     init() {
+        URLCache.shared = URLCache(memoryCapacity: 2 * 1024 * 1024, diskCapacity: 8 * 1024 * 1024)
         if let data = prefs.data(forKey: "accounts"),
            let value = try? JSONDecoder().decode([Account].self, from: data) { accounts = value }
+        roomProfiles = RoomActivityProfile.loadAll(from: prefs)
         roomInput = prefs.string(forKey: "room") ?? Bilibili.defaultRoom
-        taskInput = prefs.string(forKey: "taskIDs") ?? ""
-        activityInput = prefs.string(forKey: "activityURL") ?? ""
+        let legacyTaskInput = prefs.string(forKey: "taskIDs") ?? ""
+        let legacyActivityInput = prefs.string(forKey: "activityURL") ?? ""
+        if let initialRoomID = Bilibili.roomID(roomInput) {
+            if let profile = roomProfiles[initialRoomID] {
+                activityInput = profile.activityURL
+                taskInput = profile.taskIDs
+                manualStageSelection = profile.manualStageLabel.map { (scope: currentRoomScopeKey, label: $0) }
+            } else if !legacyActivityInput.isEmpty || !legacyTaskInput.isEmpty {
+                activityInput = legacyActivityInput
+                taskInput = legacyTaskInput
+                let migrated = RoomActivityProfile(
+                    roomID: initialRoomID,
+                    activityURL: legacyActivityInput,
+                    taskIDs: legacyTaskInput
+                )
+                roomProfiles[initialRoomID] = migrated
+                RoomActivityProfile.saveAll(roomProfiles, to: prefs)
+            } else {
+                activityInput = ""
+                taskInput = ""
+            }
+        } else {
+            activityInput = legacyActivityInput
+            taskInput = legacyTaskInput
+        }
         watchThreads = (prefs.object(forKey: "watchThreads") as? Int ?? 1).clamped(to: 1...WatchOptions.maxWatchThreads)
         if prefs.object(forKey: "autoClaim") != nil {
             autoClaim = prefs.bool(forKey: "autoClaim")
@@ -263,18 +474,34 @@ final class Workspace {
         } else {
             autoStopWhenCompleted = true
         }
+        autoStartNextStage = prefs.bool(forKey: "autoStartNextStage")
         if let data = prefs.data(forKey: "recentRooms"),
            let rooms = try? JSONDecoder().decode([RecentRoom].self, from: data) {
             recentRooms = rooms
         }
-        localNotifications = prefs.bool(forKey: "localNotifications")
-        selectedID = accounts.first { $0.id == (prefs.object(forKey: "selected") as? NSNumber)?.int64Value }?.id
-            ?? accounts.first?.id
+        notificationPrefs = NotificationPreferences.load(from: prefs)
+
+        let savedSelectedID = (prefs.object(forKey: "selected") as? NSNumber)?.int64Value
+        let initialSelectedID = accounts.first { $0.id == savedSelectedID }?.id ?? accounts.first?.id
         if let saved = prefs.stringArray(forKey: "syncedAccounts") {
             syncedAccounts = Set(saved.compactMap(Int64.init)).intersection(accounts.map(\.id))
-        } else if let selectedID {
-            syncedAccounts = [selectedID]
+        } else if let initialSelectedID {
+            syncedAccounts = [initialSelectedID]
         }
+        selectedID = initialSelectedID
+
+        networkMonitor.start { [weak self] isConnected in
+            self?.handleNetworkStatusChanged(isConnected: isConnected)
+        }
+        wakeObserver.start(
+            onWake: { [weak self] in
+                self?.handleSystemWake()
+            },
+            onSleep: { [weak self] in
+                self?.handleSystemWillSleep()
+            }
+        )
+        isInitializing = false
     }
 
     var account: Account? { accounts.first { $0.id == selectedID } }
@@ -315,6 +542,7 @@ final class Workspace {
         let scope = currentRoomScopeKey
         manualStageSelection = label.map { (scope, $0) }
         selectedRewardStage = nil
+        saveCurrentRoomProfile()
         for (uid, existing) in accountSync where existing.roomScopeKey == scope {
             var sync = existing
             let focused = ActivityParser.focusTaskNodes(sync.allTasks, manualStageLabel: label)
@@ -375,48 +603,35 @@ final class Workspace {
         GuardActionResolver.nextUpcomingStage(from: rewardStageGroups)
     }
 
+    var isNextStageAutoStartArmed: Bool {
+        autoStartNextStage && !guarding && (nextUpcomingStage != nil || armedNextStage?.scopeKey == currentRoomScopeKey)
+    }
+
     var heroActionState: GuardActionPresentation {
-        let participating = participatingAccounts
-        let scope = currentRoomScopeKey
+        let summary = multiAccountSummary
+        let selectedInput = selectedAccountProgressInput
         let selectedNeedsLogin = selectedID.map { accountsNeedingLogin.contains($0) } ?? false
-        let selectedAllClaimed = selectedAccountSync?.overallProgress.allClaimed == true
-            && (selectedAccountSync?.claimableCount ?? 0) == 0
-
-        var allClaimed = !participating.isEmpty
-        var allWatchDone = !participating.isEmpty
-        var unfinishedCount = 0
-
-        for acc in participating {
-            guard let sync = accountSync[acc.id],
-                  sync.lastSync != nil,
-                  sync.roomScopeKey == scope else {
-                allClaimed = false
-                allWatchDone = false
-                unfinishedCount += 1
-                continue
-            }
-            let accClaimed = sync.overallProgress.allClaimed && sync.claimableCount == 0 && !sync.claiming
-            let accWatchDone = sync.overallProgress.allCompleted || sync.overallProgress.allClaimed
-            if !accClaimed {
-                allClaimed = false
-                unfinishedCount += 1
-            }
-            if !accWatchDone {
-                allWatchDone = false
-            }
-        }
+        let selectedAllClaimed = selectedInput.map {
+            $0.synced && $0.isSyncFreshForCurrentDay && $0.allClaimed && $0.claimableCount == 0
+        } ?? false
+        let participating = participatingAccounts
+        let allParticipatingNeedLogin = !participating.isEmpty
+            && participating.allSatisfy { accountsNeedingLogin.contains($0.id) }
+        let roomIsOffline = (roomInfo?.roomID ?? 0) > 0 && (roomInfo?.isLive == false)
 
         return GuardActionResolver.resolve(GuardActionInput(
             accountCount: accounts.count,
             guarding: guarding,
             selectedAccountNeedsLogin: selectedNeedsLogin,
             selectedAccountAllClaimed: selectedAllClaimed,
-            allParticipatingClaimed: allClaimed,
-            allParticipatingWatchCompleted: allWatchDone,
-            unfinishedParticipatingCount: unfinishedCount,
+            allParticipatingClaimed: summary.allParticipatingClaimed,
+            allParticipatingWatchCompleted: summary.allParticipatingWatchCompleted,
+            unfinishedParticipatingCount: summary.unfinishedCount,
             claimableCount: claimableCount,
             isClaiming: isClaiming,
-            autoStopWhenCompleted: autoStopWhenCompleted
+            autoStopWhenCompleted: autoStopWhenCompleted,
+            allParticipatingNeedLogin: allParticipatingNeedLogin,
+            roomIsOffline: roomIsOffline
         ))
     }
 
@@ -435,6 +650,79 @@ final class Workspace {
             || selectedID.map { accountsClaimingSingle.contains($0) } == true
     }
 
+    func isAccountClaiming(_ uid: Int64) -> Bool {
+        oneShotClaiming
+            || accountsClaimingSingle.contains(uid)
+            || accountSync[uid]?.claiming == true
+    }
+
+    func isAccountActivelyGuarding(_ uid: Int64) -> Bool {
+        guarding && activeGuardAccountIDs.contains(uid)
+    }
+
+    private func effectiveCreditRate(for uid: Int64) -> Double? {
+        if let rate = guardSnapshotsByID[uid]?.serverCreditRate,
+           WatchETACalculator.isValidRate(rate) {
+            return rate
+        }
+        if let avg = telemetry.averageServerCreditRate,
+           WatchETACalculator.isValidRate(avg) {
+            return avg
+        }
+        return nil
+    }
+
+    var selectedAccountETA: WatchETAEstimate? {
+        guard guarding,
+              !telemetry.isWaitingForLive,
+              !(telemetry.networkOffline || isNetworkOffline),
+              let uid = selectedID,
+              !completedInSessionAccountIDs.contains(uid),
+              !accountsNeedingLogin.contains(uid) else {
+            return nil
+        }
+        if guardSnapshotsByID[uid]?.loginExpired == true { return nil }
+        guard activeGuardAccountIDs.contains(uid) || guardSnapshotsByID[uid]?.running == true else {
+            return nil
+        }
+        let progress = overallWatchProgress
+        guard progress.hasConfirmedProgress,
+              progress.target > 0,
+              !progress.allCompleted,
+              !progress.allClaimed else {
+            return nil
+        }
+        return WatchETACalculator.estimate(
+            currentMinutes: progress.current,
+            targetMinutes: progress.target,
+            serverCreditRate: effectiveCreditRate(for: uid),
+            allowBaselineFallback: telemetry.totalAccepted > 0
+        )
+    }
+
+    var overallSessionETA: WatchETAEstimate? {
+        guard guarding,
+              !telemetry.isWaitingForLive,
+              !(telemetry.networkOffline || isNetworkOffline) else {
+            return nil
+        }
+        let activeInputs = participatingAccountInputs.filter { activeGuardAccountIDs.contains($0.accountID) }
+        let summary = MultiAccountProgressEvaluator.summarize(activeInputs)
+        guard let bottleneck = summary.bottleneckAccount,
+              bottleneck.hasConfirmedProgress,
+              bottleneck.targetMinutes > 0,
+              !bottleneck.allWatchCompleted,
+              !bottleneck.allClaimed else {
+            return nil
+        }
+        return WatchETACalculator.estimate(
+            currentMinutes: bottleneck.currentMinutes,
+            targetMinutes: bottleneck.targetMinutes,
+            serverCreditRate: effectiveCreditRate(for: bottleneck.accountID),
+            allowBaselineFallback: telemetry.totalAccepted > 0
+        )
+    }
+
     var selectedAccountCookieHealth: CookieHealth? {
         selectedID.flatMap { cookieHealthByID[$0] }
     }
@@ -448,34 +736,81 @@ final class Workspace {
         }
     }
 
-    var menuBarStatusText: String? {
-        guard guarding else { return nil }
-        if claimableCount > 0 { return "可领 \(claimableCount)" }
-        let stats = overallWatchProgress
-        if stats.target > 0 && stats.hasConfirmedProgress {
-            return "\(ActivityParser.formatMinutes(stats.current))/\(ActivityParser.formatMinutes(stats.target))m"
+    var participatingAccountInputs: [AccountProgressInput] {
+        let now = Date()
+        return participatingAccounts.map { progressInput(for: $0, participating: true, now: now) }
+    }
+
+    var multiAccountSummary: MultiAccountProgressSummary {
+        MultiAccountProgressEvaluator.summarize(participatingAccountInputs)
+    }
+
+    private var selectedAccountProgressInput: AccountProgressInput? {
+        guard let acc = account else { return nil }
+        let isParticipating = participatingAccounts.contains { $0.id == acc.id }
+        return progressInput(for: acc, participating: isParticipating)
+    }
+
+    var idleRoutePresentation: IdleRoutePresentation {
+        let threads = watchThreads.clamped(to: 1...WatchOptions.maxWatchThreads)
+        return RouteCountFormatter.formatIdle(perAccountThreads: threads, accountCount: participatingAccounts.count)
+    }
+
+    var activeRoutePresentation: ActiveRoutePresentation {
+        let total: Int
+        if telemetry.totalConfiguredRoutes > 0 || telemetry.hasWorkers {
+            total = telemetry.totalConfiguredRoutes
+        } else {
+            total = watchThreads.clamped(to: 1...WatchOptions.maxWatchThreads) * max(1, telemetry.activeAccountCount)
         }
-        return "挂宝中"
+        return RouteCountFormatter.formatActive(
+            accepted: telemetry.totalAccepted,
+            total: total,
+            accountCount: telemetry.activeAccountCount,
+            perAccountConfigured: telemetry.perAccountConfiguredRoutes
+        )
+    }
+
+    var menuBarStatusText: String? {
+        multiAccountSummary.menuBarStatusText(
+            guarding: guarding,
+            selected: selectedAccountProgressInput,
+            isWaitingForLive: telemetry.isWaitingForLive,
+            networkOffline: telemetry.networkOffline || isNetworkOffline
+        )
     }
 
     func accountQuickSummary(for uid: Int64) -> String {
-        if guarding, let activeSummary = telemetry.accountSummaries[uid] {
-            return activeSummary
+        guard let acc = accounts.first(where: { $0.id == uid }) else { return "" }
+        let isParticipating = participatingAccounts.contains { $0.id == uid }
+        let input = progressInput(for: acc, participating: isParticipating)
+        return MultiAccountProgressSummary.quickSummary(for: input, guarding: guarding)
+    }
+
+    var currentRoomLastSessionSummary: LastSessionSummary? {
+        guard let summary = lastSessionSummary,
+              summary.roomScopeKey == currentRoomScopeKey else {
+            return nil
         }
-        if let sync = accountSync[uid], let date = sync.lastSync {
-            let ready = sync.claimableCount
-            if ready > 0 { return "\(ready) 项可领" }
-            return "\(date.formatted(date: .omitted, time: .shortened)) 已同步"
+        return summary
+    }
+
+    var activeGuardingAccountsSummary: String {
+        let total = participatingAccounts.count
+        guard guarding, total > 1 else { return participatingAccountsSummary }
+        let active = activeGuardAccountIDs.count
+        let finished = completedInSessionAccountIDs.count
+        if finished > 0 && active > 0 {
+            return "\(active)/\(total) 个账号运行中（\(finished) 个已完成）"
         }
-        if let health = cookieHealthByID[uid], !health.isComplete {
-            return health.missingSummary ?? "凭据不完整"
+        if active > 0 && active != total {
+            return "\(active)/\(total) 个账号运行中"
         }
-        return syncedAccounts.contains(uid) ? "已加入挂宝" : "未加入"
+        return participatingAccountsSummary
     }
 
     var participatingAccountsSummary: String {
-        var participating = accounts.filter { syncedAccounts.contains($0.id) }
-        if participating.isEmpty, let current = account { participating = [current] }
+        let participating = participatingAccounts
         guard !participating.isEmpty else { return "暂无可用账号" }
         if participating.count == 1 {
             return "1 个账号 · \(participating[0].displayName)"
@@ -487,7 +822,123 @@ final class Workspace {
         selectedAccountSync?.overallProgress ?? .empty
     }
 
+    var menuBarProgress: OverallWatchProgress {
+        let summary = multiAccountSummary
+        if guarding, summary.unfinishedCount > 0, let bottleneck = summary.bottleneckAccount {
+            let scope = currentRoomScopeKey
+            if let sync = accountSync[bottleneck.accountID],
+               sync.roomScopeKey.isEmpty || sync.roomScopeKey == scope {
+                return sync.overallProgress
+            }
+            let remaining: Double? = (bottleneck.hasConfirmedProgress && bottleneck.targetMinutes > bottleneck.currentMinutes)
+                ? max(0, bottleneck.targetMinutes - bottleneck.currentMinutes)
+                : nil
+            return OverallWatchProgress(
+                current: bottleneck.currentMinutes,
+                hasConfirmedProgress: bottleneck.hasConfirmedProgress,
+                target: bottleneck.targetMinutes,
+                nextTarget: nil,
+                remaining: remaining,
+                allCompleted: bottleneck.allWatchCompleted,
+                allClaimed: bottleneck.allClaimed,
+                claimableCount: bottleneck.claimableCount,
+                receivedCount: bottleneck.receivedCount,
+                totalCount: bottleneck.totalCount
+            )
+        }
+        return overallWatchProgress
+    }
+
+    private func isSyncFreshForCurrentDay(_ sync: AccountSync, now: Date = Date()) -> Bool {
+        guard let lastSync = sync.lastSync,
+              sync.roomScopeKey == currentRoomScopeKey else {
+            return false
+        }
+        guard ActivityParser.bilibiliDay(containing: lastSync) == ActivityParser.bilibiliDay(containing: now) else {
+            return false
+        }
+        if let focusedLabel = sync.focusedGroup?.groupLabel,
+           !focusedLabel.isEmpty,
+           let focusedStage = sync.stageGroups.first(where: { $0.label == focusedLabel }),
+           let activeEnd = focusedStage.activeEnd {
+            let nowTs = now.timeIntervalSince1970
+            if nowTs >= activeEnd {
+                let hasNewerActiveStage = sync.stageGroups.contains { stage in
+                    guard stage.label != focusedLabel, let start = stage.activeStart else { return false }
+                    if let end = stage.activeEnd {
+                        return start <= nowTs && nowTs < end
+                    }
+                    return start <= nowTs
+                }
+                if hasNewerActiveStage {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func progressInput(for acc: Account, participating: Bool, now: Date = Date()) -> AccountProgressInput {
+        let scope = currentRoomScopeKey
+        let rawSync = accountSync[acc.id]
+        let scopedSync = rawSync.flatMap { ($0.roomScopeKey.isEmpty || $0.roomScopeKey == scope) ? $0 : nil }
+        let synced = (scopedSync?.lastSync != nil) && (scopedSync?.roomScopeKey == scope)
+        let fresh = synced ? isSyncFreshForCurrentDay(scopedSync!, now: now) : false
+        let progress = scopedSync?.overallProgress ?? .empty
+        let snap = guarding ? guardSnapshotsByID[acc.id] : nil
+        let completedAutoStopped = completedInSessionAccountIDs.contains(acc.id)
+        let needsLogin = accountsNeedingLogin.contains(acc.id)
+        let loginExpired = (guarding ? (snap?.loginExpired == true) : false) || needsLogin
+        let running = guarding
+            ? (snap?.running ?? (!completedAutoStopped && activeGuardAccountIDs.contains(acc.id)))
+            : false
+        let configuredThreads = guarding
+            ? (snap?.configuredThreads ?? ((!completedAutoStopped && activeGuardAccountIDs.contains(acc.id)) ? watchThreads : 0))
+            : 0
+        let acceptedThreads = guarding ? (snap?.acceptedCount ?? 0) : 0
+        let serverCreditRate = guarding ? snap?.serverCreditRate : nil
+        let cookieMissing = cookieHealthByID[acc.id].flatMap {
+            $0.isComplete ? nil : ($0.missingSummary ?? "凭据不完整")
+        }
+        let claiming = (scopedSync?.claiming == true)
+            || accountsClaimingSingle.contains(acc.id)
+            || (oneShotClaiming && participating)
+
+        return AccountProgressInput(
+            accountID: acc.id,
+            accountName: acc.displayName,
+            participating: participating,
+            synced: synced,
+            isSyncFreshForCurrentDay: fresh,
+            running: running,
+            loginExpired: loginExpired,
+            needsLogin: needsLogin,
+            claiming: claiming,
+            syncing: scopedSync?.syncing == true,
+            taskMonitorDegraded: scopedSync?.taskMonitorDegraded == true,
+            issue: scopedSync?.issue,
+            cookieMissingSummary: cookieMissing,
+            currentMinutes: progress.current,
+            targetMinutes: progress.target,
+            hasConfirmedProgress: progress.hasConfirmedProgress,
+            claimableCount: scopedSync?.claimableCount ?? 0,
+            receivedCount: progress.receivedCount,
+            totalCount: progress.totalCount,
+            allWatchCompleted: progress.allCompleted,
+            allClaimed: progress.allClaimed,
+            configuredThreads: configuredThreads,
+            acceptedThreads: acceptedThreads,
+            serverCreditRate: serverCreditRate,
+            completedAutoStopped: completedAutoStopped
+        )
+    }
+
     // MARK: - Auth & Account Management
+
+    private enum CookieVerificationOutcome: Sendable {
+        case verified(health: CookieHealth, matchedID: Bool)
+        case failed(health: CookieHealth?, error: Error)
+    }
 
     func beginLogin(replacing: Int64? = nil) {
         let flow = LoginFlow()
@@ -496,14 +947,19 @@ final class Workspace {
             if let replacing, account.id != replacing { throw LoginError.differentAccount }
             try await CredentialStore.shared.save(cookies, for: account.id)
             guard login === flow else { return }
+            let header = SessionCookie.header(cookies)
             upsertAccount(account)
-            cookieHealthByID[account.id] = BilibiliSigning.inspectCookieHealth(SessionCookie.header(cookies))
+            cookieHealthByID[account.id] = BilibiliSigning.inspectCookieHealth(header)
             statusByID[account.id] = "已验证"
             accountsNeedingLogin.remove(account.id)
-            log("账号", "已登录 \(account.displayName)")
-            notify("账号登录成功：\(account.displayName)")
+            log("账号", "已登录 \(account.displayName)", accountID: account.id, accountName: account.displayName)
+            notify("账号登录成功：\(account.displayName)", kind: .general)
             login = nil
-            refresh()
+            if guarding && syncedAccounts.contains(account.id) {
+                hotRecoverAccountInGuard(account, cookieHeader: header)
+            } else {
+                refresh()
+            }
         }
         login = flow
         flow.start()
@@ -524,9 +980,13 @@ final class Workspace {
         cookieHealthByID[account.id] = BilibiliSigning.inspectCookieHealth(header)
         statusByID[account.id] = "已验证"
         accountsNeedingLogin.remove(account.id)
-        log("账号", "已手动导入账号 \(account.displayName)")
-        notify("账号导入成功：\(account.displayName)")
-        refresh()
+        log("账号", "已手动导入账号 \(account.displayName)", accountID: account.id, accountName: account.displayName)
+        notify("账号导入成功：\(account.displayName)", kind: .general)
+        if guarding && syncedAccounts.contains(account.id) {
+            hotRecoverAccountInGuard(account, cookieHeader: header)
+        } else {
+            refresh()
+        }
     }
 
     func openLoginInBrowser() {
@@ -549,25 +1009,173 @@ final class Workspace {
         selectedID = account.id
     }
 
-    func refreshAllCookieHealth() {
-        let currentAccounts = accounts
-        Task {
-            for acc in currentAccounts {
-                if let cookies = try? await CredentialStore.shared.load(acc.id) {
-                    let health = BilibiliSigning.inspectCookieHealth(SessionCookie.header(cookies))
-                    cookieHealthByID[acc.id] = health
-                    if !health.hasSessdata {
-                        accountsNeedingLogin.insert(acc.id)
+    func refreshAllCookieHealth(only targetIDs: Set<Int64>? = nil) {
+        let accountIDs = accounts
+            .map(\.id)
+            .filter { uid in
+                !accountsBeingRemoved.contains(uid) && (targetIDs?.contains(uid) ?? true)
+            }
+        guard !accountIDs.isEmpty else { return }
+        if targetIDs == nil {
+            cookieHealthTransientFailedIDs.removeAll()
+        } else {
+            cookieHealthTransientFailedIDs.subtract(accountIDs)
+        }
+        cookieHealthRefreshToken &+= 1
+        let token = cookieHealthRefreshToken
+        Task { [weak self] in
+            await AccountPolling.run(accounts: accountIDs, limit: 4, fetch: { uid -> CookieVerificationOutcome in
+                var health: CookieHealth?
+                do {
+                    let cookies = try await CredentialStore.shared.load(uid)
+                    let header = SessionCookie.header(cookies)
+                    let inspected = BilibiliSigning.inspectCookieHealth(header)
+                    health = inspected
+                    guard inspected.hasSessdata, !header.isEmpty else {
+                        return .failed(health: inspected, error: BiliError.signedOut)
+                    }
+                    let verified = try await Bilibili.account(cookie: header)
+                    return .verified(health: inspected, matchedID: verified.id == uid)
+                } catch {
+                    return .failed(health: health, error: error)
+                }
+            }, receive: { [weak self] uid, outcome in
+                guard let self,
+                      self.cookieHealthRefreshToken == token,
+                      let acc = self.accounts.first(where: { $0.id == uid }),
+                      !self.accountsBeingRemoved.contains(uid) else { return }
+                switch outcome {
+                case let .verified(health, matchedID):
+                    self.cookieHealthTransientFailedIDs.remove(uid)
+                    self.cookieHealthByID[uid] = health
+                    if matchedID {
+                        self.statusByID[uid] = "已验证"
+                        self.accountsNeedingLogin.remove(uid)
+                    } else {
+                        self.statusByID[uid] = "账号不匹配"
+                        self.accountsNeedingLogin.insert(uid)
+                    }
+                case let .failed(health, error):
+                    if let health {
+                        self.cookieHealthByID[uid] = health
+                    }
+                    let hadIssue = self.accountsNeedingLogin.contains(uid)
+                    if let health, !health.hasSessdata {
+                        self.accountsNeedingLogin.insert(uid)
+                    }
+                    self.statusByID[uid] = error.localizedDescription
+                    self.recordLoginIssue(error, for: uid)
+                    if BilibiliNetworkRetry.isTransientTransportError(error) && !self.accountsNeedingLogin.contains(uid) {
+                        self.cookieHealthTransientFailedIDs.insert(uid)
+                    } else {
+                        self.cookieHealthTransientFailedIDs.remove(uid)
+                    }
+                    if !hadIssue && self.accountsNeedingLogin.contains(uid) {
+                        self.log(
+                            "账号",
+                            "登录已过期或凭据失效，请重新登录",
+                            level: "warning",
+                            accountID: uid,
+                            accountName: acc.displayName
+                        )
+                        self.notify(
+                            "[\(acc.displayName)] 登录已过期，请重新登录",
+                            kind: .accountIssue,
+                            level: "warning"
+                        )
                     }
                 }
-            }
+            })
         }
+    }
+
+    // MARK: - Per-Room Profiles & Pinning
+
+    var sortedRecentRooms: [RecentRoom] {
+        let pinned = recentRooms.filter { isRoomPinned($0.id) }
+        let unpinned = recentRooms.filter { !isRoomPinned($0.id) }
+        return pinned + unpinned
+    }
+
+    func togglePinRoom(_ roomID: String) {
+        let key = Bilibili.roomID(roomID) ?? roomID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        var profile = roomProfiles[key] ?? RoomActivityProfile(roomID: key)
+        profile.pinned.toggle()
+        if profile.isDefaultEmpty {
+            roomProfiles.removeValue(forKey: key)
+        } else {
+            roomProfiles[key] = profile
+        }
+        RoomActivityProfile.saveAll(roomProfiles, to: prefs)
+    }
+
+    func isRoomPinned(_ roomID: String) -> Bool {
+        let key = Bilibili.roomID(roomID) ?? roomID
+        return roomProfiles[key]?.pinned == true
+    }
+
+    func hasCustomConfig(for roomID: String) -> Bool {
+        let key = Bilibili.roomID(roomID) ?? roomID
+        if key == self.roomID {
+            let currentHasConfig = !activityInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !taskInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if currentHasConfig { return true }
+        }
+        return roomProfiles[key]?.hasCustomConfig == true
+    }
+
+    private func saveCurrentRoomProfile() {
+        guard let id = roomID else { return }
+        saveProfile(
+            for: id,
+            activityURL: activityInput,
+            taskIDs: taskInput,
+            manualStageLabel: manualStageLabel
+        )
+    }
+
+    private func saveProfile(
+        for roomID: String,
+        activityURL: String,
+        taskIDs: String,
+        manualStageLabel: String?
+    ) {
+        var profile = roomProfiles[roomID] ?? RoomActivityProfile(roomID: roomID)
+        profile.activityURL = activityURL
+        profile.taskIDs = taskIDs
+        profile.manualStageLabel = manualStageLabel
+        if profile.isDefaultEmpty {
+            roomProfiles.removeValue(forKey: roomID)
+        } else {
+            roomProfiles[roomID] = profile
+        }
+        RoomActivityProfile.saveAll(roomProfiles, to: prefs)
     }
 
     func selectRoom(_ id: String) {
         guard !guarding else { return }
+        if let outgoingRoomID = roomID {
+            saveProfile(
+                for: outgoingRoomID,
+                activityURL: activityInput,
+                taskIDs: taskInput,
+                manualStageLabel: manualStageLabel
+            )
+        }
         selectedRewardStage = nil
+        lastSessionSummary = nil
         roomInput = id
+        if let targetRoomID = Bilibili.roomID(id), let profile = roomProfiles[targetRoomID] {
+            activityInput = profile.activityURL
+            taskInput = profile.taskIDs
+            manualStageSelection = profile.manualStageLabel.map { (scope: currentRoomScopeKey, label: $0) }
+        } else {
+            activityInput = ""
+            taskInput = ""
+            manualStageSelection = nil
+        }
+        cancelNextStageAutoStart()
         rediscover()
     }
 
@@ -579,9 +1187,12 @@ final class Workspace {
             RecentRoom(id: idStr, title: info.title, anchor: info.anchor, coverURL: info.coverURL),
             at: 0
         )
-        if list.count > 8 { list = Array(list.prefix(8)) }
-        recentRooms = list
-        if let data = try? JSONEncoder().encode(list) {
+        let maxUnpinned = 8
+        let unpinnedIDs = list.filter { !isRoomPinned($0.id) }.prefix(maxUnpinned).map(\.id)
+        let allowedUnpinned = Set(unpinnedIDs)
+        let trimmed = list.filter { isRoomPinned($0.id) || allowedUnpinned.contains($0.id) }
+        recentRooms = trimmed
+        if let data = try? JSONEncoder().encode(trimmed) {
             prefs.set(data, forKey: "recentRooms")
         }
     }
@@ -593,7 +1204,9 @@ final class Workspace {
             do {
                 let cookies = try await CredentialStore.shared.load(account.id)
                 let header = SessionCookie.header(cookies)
-                cookieHealthByID[account.id] = BilibiliSigning.inspectCookieHealth(header)
+                let health = BilibiliSigning.inspectCookieHealth(header)
+                cookieHealthByID[account.id] = health
+                guard !header.isEmpty, health.hasSessdata else { throw BiliError.signedOut }
                 let verified = try await Bilibili.account(cookie: header)
                 guard accounts.contains(where: { $0.id == account.id }) else { return }
                 statusByID[account.id] = verified.id == account.id ? "已验证" : "账号不匹配"
@@ -614,13 +1227,22 @@ final class Workspace {
 
     func remove(_ uid: Int64) {
         guard accountsBeingRemoved.insert(uid).inserted else { return }
+        accountGuardMutationTokens[uid] = (accountGuardMutationTokens[uid] ?? 0) &+ 1
+        accountGuardMutationTasks.removeValue(forKey: uid)?.cancel()
         Task {
             defer { accountsBeingRemoved.remove(uid) }
             if let coordinator = multiWatcher, guarding {
                 let remainingActive = await coordinator.stopAccount(uid)
                 let residualEvents = await coordinator.drainEvents()
                 for item in residualEvents {
-                    log(item.event.category, "[\(item.accountName)] \(item.event.message)")
+                    let isAccountEvent = item.accountID > 0
+                    log(
+                        item.event.category,
+                        item.event.message,
+                        level: item.event.level,
+                        accountID: isAccountEvent ? item.accountID : nil,
+                        accountName: isAccountEvent ? item.accountName : nil
+                    )
                 }
                 if !remainingActive && self.multiWatcher === coordinator {
                     stopGuard()
@@ -632,10 +1254,16 @@ final class Workspace {
             statusByID[uid] = nil
             cookieHealthByID[uid] = nil
             accountsNeedingLogin.remove(uid)
+            cookieHealthTransientFailedIDs.remove(uid)
             accountSync[uid] = nil
+            completedInSessionAccountIDs.remove(uid)
+            consecutiveCompletedPollsByAccount.removeValue(forKey: uid)
+            guardSnapshotsByID.removeValue(forKey: uid)
+            activeGuardAccountIDs.remove(uid)
             setSync(false, for: uid)
             if selectedID == uid { selectedID = accounts.first?.id }
             saveAccounts()
+            scheduleNextStageAutoStart()
         }
     }
 
@@ -650,12 +1278,226 @@ final class Workspace {
         activity = nil
         actionMessage = nil
         if let account { verify(account) }
-        if !guarding { refresh() }
+        if !guarding { refreshIdleProgressIfStale() }
     }
 
     func setSync(_ enabled: Bool, for uid: Int64) {
+        let wasSynced = syncedAccounts.contains(uid)
         if enabled { syncedAccounts.insert(uid) } else { syncedAccounts.remove(uid) }
         prefs.set(syncedAccounts.sorted().map(String.init), forKey: "syncedAccounts")
+        guard !accountsBeingRemoved.contains(uid) else { return }
+        if !guarding {
+            if enabled && !wasSynced {
+                refreshIdleProgressIfStale()
+            }
+            return
+        }
+        if enabled {
+            if !activeGuardAccountIDs.contains(uid) {
+                joinGuardingAccount(uid)
+            }
+        } else if wasSynced || activeGuardAccountIDs.contains(uid) || guardSnapshotsByID[uid] != nil {
+            stopGuardingAccount(uid)
+        }
+    }
+
+    private func makeSessionWatchOptions(for acc: Account, cookieHeader: String) -> WatchOptions? {
+        guard let targetRoomID = activeGuardRoomID ?? roomID else { return nil }
+        let threads = guarding ? activeGuardThreads : watchThreads.clamped(to: 1...WatchOptions.maxWatchThreads)
+        return WatchOptions(
+            accountID: acc.id,
+            accountName: acc.displayName,
+            cookie: cookieHeader,
+            roomID: targetRoomID,
+            activityURL: guarding ? activeGuardActivityURL : Bilibili.officialURL(activityInput),
+            checkInterval: defaultPollSeconds,
+            autoClaim: autoClaim,
+            manualTaskIDs: guarding ? activeGuardManualTaskIDs : Bilibili.taskIDs(taskInput),
+            watchThreads: threads,
+            manualStageLabel: guarding ? activeGuardStageLabel : manualStageLabel,
+            autoClaimPolicy: autoClaimPolicy
+        )
+    }
+
+    private func enqueueAccountGuardMutation(
+        for uid: Int64,
+        operation: @escaping @MainActor (UInt64, UInt64) async -> Void
+    ) {
+        let sessionToken = guardSessionToken
+        let nextToken = (accountGuardMutationTokens[uid] ?? 0) &+ 1
+        accountGuardMutationTokens[uid] = nextToken
+        let previous = accountGuardMutationTasks[uid]
+        accountGuardMutationTasks[uid] = Task { [weak self] in
+            if let previous {
+                await previous.value
+            }
+            guard let self,
+                  self.guardSessionToken == sessionToken,
+                  self.accountGuardMutationTokens[uid] == nextToken else {
+                return
+            }
+            await operation(sessionToken, nextToken)
+        }
+    }
+
+    func joinGuardingAccount(_ uid: Int64) {
+        guard guarding,
+              accounts.contains(where: { $0.id == uid }),
+              !accountsBeingRemoved.contains(uid) else {
+            return
+        }
+        if !syncedAccounts.contains(uid) {
+            syncedAccounts.insert(uid)
+            prefs.set(syncedAccounts.sorted().map(String.init), forKey: "syncedAccounts")
+        }
+        completedInSessionAccountIDs.remove(uid)
+        consecutiveCompletedPollsByAccount.removeValue(forKey: uid)
+
+        enqueueAccountGuardMutation(for: uid) { [weak self] sessionToken, _ in
+            guard let self else { return }
+            if self.multiWatcher == nil, let startTask = self.startGuardTask {
+                await startTask.value
+            }
+            guard self.guardSessionToken == sessionToken,
+                  self.guarding,
+                  let coordinator = self.multiWatcher,
+                  let acc = self.accounts.first(where: { $0.id == uid }),
+                  !self.accountsBeingRemoved.contains(uid) else {
+                return
+            }
+            do {
+                let cookies = try await CredentialStore.shared.load(uid)
+                guard self.guardSessionToken == sessionToken,
+                      self.guarding,
+                      self.multiWatcher === coordinator,
+                      !self.accountsBeingRemoved.contains(uid) else {
+                    return
+                }
+                let header = SessionCookie.header(cookies)
+                let inspected = BilibiliSigning.inspectCookieHealth(header)
+                self.cookieHealthByID[uid] = inspected
+                guard !header.isEmpty, inspected.hasSessdata else { throw BiliError.signedOut }
+                guard let options = self.makeSessionWatchOptions(for: acc, cookieHeader: header) else { return }
+                let added = await coordinator.addAccount(options)
+                guard self.guardSessionToken == sessionToken,
+                      self.multiWatcher === coordinator else {
+                    return
+                }
+                let residualEvents = await coordinator.drainEvents()
+                self.handleDrainedEvents(residualEvents, multiAccount: self.activeGuardAccountIDs.count > 1 || added)
+                if added {
+                    self.activeGuardAccountIDs.insert(uid)
+                    self.accountsNeedingLogin.remove(uid)
+                    let snap = await coordinator.snapshot(includeWorkers: false)
+                    guard self.guardSessionToken == sessionToken,
+                          self.multiWatcher === coordinator else {
+                        return
+                    }
+                    self.applyTelemetrySnapshot(snap)
+                    if let accSnap = snap.accounts.first(where: { $0.accountID == uid }) {
+                        self.guardSnapshotsByID[uid] = accSnap
+                    }
+                }
+            } catch {
+                guard self.guardSessionToken == sessionToken else { return }
+                self.recordLoginIssue(error, for: uid)
+                self.log(
+                    "账号",
+                    "加入当前挂宝失败：\(error.localizedDescription)",
+                    level: "warning",
+                    accountID: uid,
+                    accountName: acc.displayName
+                )
+                self.message = "\(acc.displayName)：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func stopGuardingAccount(_ uid: Int64) {
+        guard guarding else { return }
+        if syncedAccounts.count > 1, syncedAccounts.remove(uid) != nil {
+            prefs.set(syncedAccounts.sorted().map(String.init), forKey: "syncedAccounts")
+        }
+        enqueueAccountGuardMutation(for: uid) { [weak self] sessionToken, _ in
+            guard let self else { return }
+            if self.multiWatcher == nil, let startTask = self.startGuardTask {
+                await startTask.value
+            }
+            guard self.guardSessionToken == sessionToken,
+                  self.guarding,
+                  let coordinator = self.multiWatcher else {
+                return
+            }
+            let name = self.accounts.first(where: { $0.id == uid })?.displayName
+                ?? self.guardSnapshotsByID[uid]?.accountName
+                ?? String(uid)
+            let remainingActive = await coordinator.stopAccount(uid)
+            guard self.guardSessionToken == sessionToken,
+                  self.multiWatcher === coordinator else {
+                return
+            }
+            let residualEvents = await coordinator.drainEvents()
+            self.handleDrainedEvents(residualEvents, multiAccount: self.activeGuardAccountIDs.count > 1)
+            self.activeGuardAccountIDs.remove(uid)
+            self.guardSnapshotsByID.removeValue(forKey: uid)
+            self.consecutiveCompletedPollsByAccount.removeValue(forKey: uid)
+            self.completedInSessionAccountIDs.remove(uid)
+            if self.accountSync[uid]?.claiming == true {
+                self.accountSync[uid]?.claiming = false
+            }
+            self.log("账号", "已停止该账号当前挂宝", accountID: uid, accountName: name)
+            if !remainingActive {
+                self.stopGuard()
+                return
+            }
+            let snap = await coordinator.snapshot(includeWorkers: false)
+            guard self.guardSessionToken == sessionToken,
+                  self.multiWatcher === coordinator else {
+                return
+            }
+            self.applyTelemetrySnapshot(snap)
+        }
+    }
+
+    private func hotRecoverAccountInGuard(_ account: Account, cookieHeader: String) {
+        guard guarding, syncedAccounts.contains(account.id), !accountsBeingRemoved.contains(account.id) else { return }
+        let uid = account.id
+        enqueueAccountGuardMutation(for: uid) { [weak self] sessionToken, _ in
+            guard let self else { return }
+            if self.multiWatcher == nil, let startTask = self.startGuardTask {
+                await startTask.value
+            }
+            guard self.guardSessionToken == sessionToken,
+                  self.guarding,
+                  let coordinator = self.multiWatcher,
+                  self.syncedAccounts.contains(uid),
+                  !self.accountsBeingRemoved.contains(uid),
+                  let freshAcc = self.accounts.first(where: { $0.id == uid }),
+                  let options = self.makeSessionWatchOptions(for: freshAcc, cookieHeader: cookieHeader) else {
+                return
+            }
+            self.completedInSessionAccountIDs.remove(uid)
+            self.consecutiveCompletedPollsByAccount.removeValue(forKey: uid)
+            let replaced = await coordinator.replaceAccount(options)
+            guard self.guardSessionToken == sessionToken,
+                  self.multiWatcher === coordinator else {
+                return
+            }
+            let residualEvents = await coordinator.drainEvents()
+            self.handleDrainedEvents(residualEvents, multiAccount: self.activeGuardAccountIDs.count > 1 || replaced)
+            if replaced {
+                self.activeGuardAccountIDs.insert(uid)
+                let snap = await coordinator.snapshot(includeWorkers: false)
+                guard self.guardSessionToken == sessionToken,
+                      self.multiWatcher === coordinator else {
+                    return
+                }
+                self.applyTelemetrySnapshot(snap)
+                if let accSnap = snap.accounts.first(where: { $0.accountID == uid }) {
+                    self.guardSnapshotsByID[uid] = accSnap
+                }
+            }
+        }
     }
 
     // MARK: - Multi-Threaded Headless Guarding
@@ -696,28 +1538,70 @@ final class Workspace {
         startGuardTask?.cancel()
         snapshotPollTask?.cancel()
         actionMessage = nil
-        consecutiveAllClaimedPolls = 0
+        lastSessionSummary = nil
+        completedInSessionAccountIDs.removeAll()
+        consecutiveCompletedPollsByAccount.removeAll()
+        guardSnapshotsByID.removeAll()
         sessionSuppressAutoStop = ignoreAutoStopForSession
-        activeGuardAccountIDs.removeAll()
-        guarding = true
-        beginPreventSleep()
-        telemetry.reset()
+
+        let inputs = participating.map { progressInput(for: $0, participating: true) }
+        let plan = MultiAccountProgressEvaluator.accountsToStart(
+            inputs,
+            autoStopWhenCompleted: autoStopWhenCompleted,
+            ignoreAutoStopForSession: ignoreAutoStopForSession
+        )
+        let startIDs = Set(plan.toStart)
+        let accountsToLaunch = participating.filter { startIDs.contains($0.id) }
+        let skippedAccounts = participating.filter { !startIDs.contains($0.id) }
+        if !skippedAccounts.isEmpty {
+            let names = skippedAccounts.map(\.displayName).joined(separator: "、")
+            log("挂宝", "以下账号本场奖励已全部领完，本次自动跳过：\(names)")
+        }
+        let healthyToLaunch = accountsToLaunch.filter { !accountsNeedingLogin.contains($0.id) }
+        let expiredSkipped = accountsToLaunch.filter { accountsNeedingLogin.contains($0.id) }
+        if !healthyToLaunch.isEmpty && !expiredSkipped.isEmpty {
+            let names = expiredSkipped.map(\.displayName).joined(separator: "、")
+            log("账号", "以下账号登录已过期，本次自动跳过：\(names)", level: "warning")
+        }
+        let launchTargets = healthyToLaunch.isEmpty ? accountsToLaunch : healthyToLaunch
 
         let threads = watchThreads.clamped(to: 1...WatchOptions.maxWatchThreads)
         let interval = defaultPollSeconds
         let autoClaimEnabled = autoClaim
+        let claimPolicy = autoClaimPolicy
         let manualIDs = Bilibili.taskIDs(taskInput)
         let stageLabel = manualStageLabel
         let customActivityURL = Bilibili.officialURL(activityInput)
+        let initialWaitingForLive = (roomInfo?.roomID ?? 0) > 0 && (roomInfo?.isLive == false)
+        let initialOffline = isNetworkOffline
+
+        cancelIdleRefresh()
+        cancelNextStageAutoStart()
+        activeGuardRoomID = targetRoomID
+        activeGuardActivityURL = customActivityURL
+        activeGuardManualTaskIDs = manualIDs
+        activeGuardStageLabel = stageLabel
+        activeGuardThreads = threads
+        activeGuardAccountIDs = Set(launchTargets.map(\.id))
+        guarding = true
+        beginPreventSleep()
+        telemetry.reset()
+        telemetry.seedConfigured(
+            accountCount: launchTargets.count,
+            perAccountThreads: threads,
+            isWaitingForLive: initialWaitingForLive,
+            networkOffline: initialOffline
+        )
 
         startGuardTask = Task { [weak self] in
             var optionsList: [WatchOptions] = []
-            for acc in participating {
+            for acc in launchTargets {
                 guard !Task.isCancelled else { return }
                 do {
                     let cookies = try await CredentialStore.shared.load(acc.id)
                     let header = SessionCookie.header(cookies)
-                    guard !header.isEmpty else { throw BiliError.signedOut }
+                    let inspected = BilibiliSigning.inspectCookieHealth(header)
+                    guard !header.isEmpty, inspected.hasSessdata else { throw BiliError.signedOut }
                     optionsList.append(WatchOptions(
                         accountID: acc.id,
                         accountName: acc.displayName,
@@ -728,12 +1612,19 @@ final class Workspace {
                         autoClaim: autoClaimEnabled,
                         manualTaskIDs: manualIDs,
                         watchThreads: threads,
-                        manualStageLabel: stageLabel
+                        manualStageLabel: stageLabel,
+                        autoClaimPolicy: claimPolicy
                     ))
                 } catch {
                     guard let self, self.guardSessionToken == sessionToken else { return }
                     self.recordLoginIssue(error, for: acc.id)
-                    self.log("账号", "\(acc.displayName)：\(error.localizedDescription)")
+                    self.log(
+                        "账号",
+                        error.localizedDescription,
+                        level: "warning",
+                        accountID: acc.id,
+                        accountName: acc.displayName
+                    )
                 }
             }
 
@@ -742,21 +1633,41 @@ final class Workspace {
             }
 
             optionsList.removeAll { opt in
-                self.accountsBeingRemoved.contains(opt.accountID) || !self.accounts.contains { $0.id == opt.accountID }
+                self.accountsBeingRemoved.contains(opt.accountID)
+                    || !self.syncedAccounts.contains(opt.accountID)
+                    || !self.accounts.contains { $0.id == opt.accountID }
             }
             guard !optionsList.isEmpty else {
                 self.guardSessionToken &+= 1
                 self.guarding = false
                 self.startGuardTask = nil
+                self.clearActiveGuardSessionMetadata()
+                self.activeGuardAccountIDs.removeAll()
+                self.telemetry.reset()
                 self.endPreventSleep()
                 self.message = "所选账号的登录凭据不可用，请重新登录"
+                self.scheduleNextStageAutoStart()
                 return
             }
 
             let coordinator = MultiAccountWatcher(optionsList: optionsList)
             self.multiWatcher = coordinator
             self.activeGuardAccountIDs = Set(optionsList.map(\.accountID))
+            let roomKnownOffline = self.roomInfo != nil && self.roomInfo?.isLive == false
+            let currentlyOffline = self.isNetworkOffline
+            self.telemetry.seedConfigured(
+                accountCount: optionsList.count,
+                perAccountThreads: threads,
+                isWaitingForLive: roomKnownOffline,
+                networkOffline: currentlyOffline
+            )
+            if currentlyOffline {
+                await coordinator.setNetworkAvailable(false)
+            }
             await coordinator.start()
+            if self.isNetworkOffline != currentlyOffline {
+                await coordinator.setNetworkAvailable(!self.isNetworkOffline)
+            }
 
             guard !Task.isCancelled, self.guardSessionToken == sessionToken, self.guarding else {
                 if self.multiWatcher === coordinator { self.multiWatcher = nil }
@@ -765,8 +1676,25 @@ final class Workspace {
             }
 
             self.startGuardTask = nil
-            self.log("挂宝", "开始挂宝：房间 \(targetRoomID)，\(optionsList.count) 个账号，每账号 \(threads) 路并发")
-            self.notify("开始挂宝：房间 \(targetRoomID)（\(threads) 路并发）")
+            if self.roomInfo != nil && self.roomInfo?.isLive == false {
+                let waitingSummary: String
+                if optionsList.count > 1 {
+                    waitingSummary = "开始等待开播：房间 \(targetRoomID)（\(optionsList.count) 个账号，开播后自动启动每号 \(threads) 路）"
+                } else {
+                    waitingSummary = "开始等待开播：房间 \(targetRoomID)（开播后自动启动 \(threads) 路并发）"
+                }
+                self.log("挂宝", waitingSummary)
+                self.notify(waitingSummary, kind: .liveStart)
+            } else if optionsList.count > 1 {
+                let totalRoutes = optionsList.count * threads
+                let startSummary = "开始挂宝：房间 \(targetRoomID)（\(optionsList.count) 个账号，每号 \(threads) 路，共 \(totalRoutes) 路）"
+                self.log("挂宝", startSummary)
+                self.notify(startSummary, kind: .liveStart)
+            } else {
+                let startSummary = "开始挂宝：房间 \(targetRoomID)（\(threads) 路并发）"
+                self.log("挂宝", startSummary)
+                self.notify(startSummary, kind: .liveStart)
+            }
             self.startSnapshotPolling(for: coordinator, sessionToken: sessionToken, scopeKey: scopeKey)
         }
     }
@@ -786,8 +1714,18 @@ final class Workspace {
                       self.guardSessionToken == sessionToken,
                       self.multiWatcher === coordinator else { break }
 
-                self.telemetry.apply(snap)
-                let activeIDs = Set(snap.accounts.filter { !$0.loginExpired }.map(\.accountID))
+                self.applyTelemetrySnapshot(snap)
+                let liveSnapAccounts = snap.accounts.filter { accSnap in
+                    self.accounts.contains(where: { $0.id == accSnap.accountID })
+                        && !self.accountsBeingRemoved.contains(accSnap.accountID)
+                }
+                var nextSnapshotsByID: [Int64: AccountWatchSnapshot] = [:]
+                nextSnapshotsByID.reserveCapacity(liveSnapAccounts.count)
+                for accSnap in liveSnapAccounts {
+                    nextSnapshotsByID[accSnap.accountID] = accSnap
+                }
+                self.guardSnapshotsByID = nextSnapshotsByID
+                let activeIDs = Set(liveSnapAccounts.filter { !$0.loginExpired }.map(\.accountID))
                 if self.activeGuardAccountIDs != activeIDs { self.activeGuardAccountIDs = activeIDs }
 
                 if let firstRoom = snap.accounts.compactMap(\.room).first(where: { $0.roomID > 0 }) {
@@ -797,11 +1735,18 @@ final class Workspace {
                     }
                 }
                 for accSnap in snap.accounts {
+                    guard self.accounts.contains(where: { $0.id == accSnap.accountID }),
+                          !self.accountsBeingRemoved.contains(accSnap.accountID) else { continue }
                     let existing = self.accountSync[accSnap.accountID, default: AccountSync()]
                     var updated = existing
                     if !accSnap.allTasks.isEmpty || accSnap.lastTaskSync != nil {
                         updated.applyTasks(accSnap.allTasks, focused: accSnap.focusedGroup, scopeKey: scopeKey)
-                        updated.lastSync = accSnap.lastTaskSync
+                        if let taskSync = accSnap.lastTaskSync {
+                            updated.lastSync = taskSync
+                            updated.lastAttemptAt = taskSync
+                        } else if existing.roomScopeKey != scopeKey || !self.isSyncFreshForCurrentDay(existing) {
+                            updated.lastSync = nil
+                        }
                     }
                     updated.issue = accSnap.issue
                     updated.claiming = accSnap.claiming
@@ -815,59 +1760,211 @@ final class Workspace {
                         self.statusByID[accSnap.accountID] = "登录已过期"
                     }
                 }
-                for item in events {
-                    let prefix = snap.accounts.count > 1 ? "[\(item.accountName)] " : ""
-                    self.log(item.event.category, prefix + item.event.message)
-                    if item.event.notify {
-                        self.notify(prefix + item.event.message, level: item.event.level)
-                    }
-                }
+                self.handleDrainedEvents(events, multiAccount: snap.accounts.count > 1)
                 if !snap.running {
-                    if snap.accounts.allSatisfy(\.loginExpired) {
-                        self.log("挂宝", "所有参与账号登录已过期，挂宝已自动停止")
-                        self.notify("所有参与账号登录已过期，挂宝已自动停止", level: "warning")
+                    if !snap.accounts.isEmpty && snap.accounts.allSatisfy(\.loginExpired) && self.completedInSessionAccountIDs.isEmpty {
+                        self.log("挂宝", "所有参与账号登录已过期，挂宝已自动停止", level: "warning")
+                        self.notify("所有参与账号登录已过期，挂宝已自动停止", kind: .accountIssue, level: "warning")
                     }
+                    self.captureLastSessionSummary(completedAllRewards: false)
                     self.guardSessionToken &+= 1
                     self.guarding = false
                     self.sessionSuppressAutoStop = false
                     self.multiWatcher = nil
                     self.snapshotPollTask = nil
+                    self.clearActiveGuardSessionMetadata()
+                    self.completedInSessionAccountIDs.removeAll()
+                    self.consecutiveCompletedPollsByAccount.removeAll()
+                    self.guardSnapshotsByID.removeAll()
+                    self.activeGuardAccountIDs.removeAll()
                     self.telemetry.reset()
                     self.endPreventSleep()
+                    self.scheduleNextStageAutoStart()
                     break
                 }
-                if self.autoStopWhenCompleted && !self.sessionSuppressAutoStop && self.guarding && !snap.accounts.isEmpty {
-                    let allClaimed = snap.accounts.allSatisfy { acc in
-                        guard let focused = acc.focusedGroup, !focused.nodes.isEmpty,
-                              acc.lastTaskSync != nil, !acc.taskMonitorDegraded else { return false }
-                        return focused.allReceived && !acc.claiming && !acc.allTasks.contains(where: \.isClaimable)
-                    }
-                    if allClaimed {
-                        self.consecutiveAllClaimedPolls += 1
-                        if self.consecutiveAllClaimedPolls >= 2 {
-                            self.log("挂宝", "今日奖励已全部领完，已自动停止挂宝")
-                            self.notify("今日奖励已全部领完，已自动停止挂宝")
-                            self.stopGuard()
-                            break
+                if self.autoStopWhenCompleted && !self.sessionSuppressAutoStop && self.guarding && !liveSnapAccounts.isEmpty {
+                    let now = Date()
+                    let pollInputs: [AccountProgressInput] = liveSnapAccounts.map { accSnap in
+                        let sync = self.accountSync[accSnap.accountID]
+                        let synced = sync?.lastSync != nil && sync?.roomScopeKey == scopeKey
+                        let fresh = synced ? (sync.map { self.isSyncFreshForCurrentDay($0, now: now) } ?? false) : false
+                        let progress = sync?.overallProgress ?? .empty
+                        let claimable = sync?.claimableCount ?? accSnap.allTasks.filter { !$0.isUtilityTimer && $0.isClaimable }.count
+                        let completedAutoStopped = self.completedInSessionAccountIDs.contains(accSnap.accountID)
+                        let allClaimed = progress.allClaimed
+                        let isActive = !accSnap.loginExpired && !completedAutoStopped && accSnap.running
+                        let completedThisPoll = isActive
+                            && synced
+                            && fresh
+                            && !accSnap.taskMonitorDegraded
+                            && allClaimed
+                            && claimable == 0
+                            && !accSnap.claiming
+                        if completedThisPoll {
+                            self.consecutiveCompletedPollsByAccount[accSnap.accountID, default: 0] += 1
+                        } else {
+                            self.consecutiveCompletedPollsByAccount[accSnap.accountID] = 0
                         }
-                    } else {
-                        self.consecutiveAllClaimedPolls = 0
+                        let streakMet = (self.consecutiveCompletedPollsByAccount[accSnap.accountID] ?? 0) >= 2
+                        return AccountProgressInput(
+                            accountID: accSnap.accountID,
+                            accountName: accSnap.accountName,
+                            participating: true,
+                            synced: synced,
+                            isSyncFreshForCurrentDay: fresh,
+                            running: accSnap.running,
+                            loginExpired: accSnap.loginExpired,
+                            needsLogin: self.accountsNeedingLogin.contains(accSnap.accountID),
+                            claiming: accSnap.claiming,
+                            syncing: false,
+                            taskMonitorDegraded: accSnap.taskMonitorDegraded,
+                            issue: accSnap.issue,
+                            cookieMissingSummary: nil,
+                            currentMinutes: progress.current,
+                            targetMinutes: progress.target,
+                            hasConfirmedProgress: progress.hasConfirmedProgress,
+                            claimableCount: claimable,
+                            receivedCount: progress.receivedCount,
+                            totalCount: progress.totalCount,
+                            allWatchCompleted: progress.allCompleted,
+                            allClaimed: allClaimed && streakMet,
+                            configuredThreads: accSnap.configuredThreads,
+                            acceptedThreads: accSnap.acceptedCount,
+                            serverCreditRate: accSnap.serverCreditRate,
+                            completedAutoStopped: completedAutoStopped
+                        )
                     }
+
+                    let completionAction = MultiAccountProgressEvaluator.evaluateActiveSession(
+                        pollInputs,
+                        autoStopWhenCompleted: true,
+                        ignoreAutoStopForSession: false
+                    )
+                    var shouldExitPollLoop = false
+                    switch completionAction {
+                    case .none:
+                        break
+                    case .stopEntireSession:
+                        self.captureLastSessionSummary(completedAllRewards: true)
+                        let avgSuffix = self.currentRoomLastSessionSummary.map { "（\($0.formattedSentenceText)）" } ?? ""
+                        let msg = "当前场次奖励已全部领完，已自动停止挂宝\(avgSuffix)"
+                        self.log("挂宝", msg)
+                        self.notify(msg, kind: .reward)
+                        self.stopGuard(preserveCapturedSummary: true)
+                        shouldExitPollLoop = true
+                    case .stopCompletedAccounts(let accountIDs):
+                        for id in accountIDs {
+                            let remainingActive = await coordinator.stopAccount(id)
+                            guard !Task.isCancelled,
+                                  self.guardSessionToken == sessionToken,
+                                  self.multiWatcher === coordinator else {
+                                shouldExitPollLoop = true
+                                break
+                            }
+                            let residualEvents = await coordinator.drainEvents()
+                            guard !Task.isCancelled,
+                                  self.guardSessionToken == sessionToken,
+                                  self.multiWatcher === coordinator else {
+                                shouldExitPollLoop = true
+                                break
+                            }
+                            self.handleDrainedEvents(residualEvents, multiAccount: snap.accounts.count > 1)
+                            self.consecutiveCompletedPollsByAccount.removeValue(forKey: id)
+                            self.guardSnapshotsByID.removeValue(forKey: id)
+                            self.activeGuardAccountIDs.remove(id)
+                            if self.accounts.contains(where: { $0.id == id }) && !self.accountsBeingRemoved.contains(id) {
+                                self.completedInSessionAccountIDs.insert(id)
+                                let name = self.accounts.first(where: { $0.id == id })?.displayName
+                                    ?? snap.accounts.first(where: { $0.accountID == id })?.accountName
+                                    ?? String(id)
+                                self.log("挂宝", "当前场次奖励已全部领完，已自动停止该账号挂宝", accountID: id, accountName: name)
+                                self.notify("[\(name)] 当前场次奖励已全部领完，已自动停止该账号挂宝", kind: .reward)
+                            }
+                            if !remainingActive {
+                                self.captureLastSessionSummary(completedAllRewards: true)
+                                let avgSuffix = self.currentRoomLastSessionSummary.map { "（\($0.formattedSentenceText)）" } ?? ""
+                                let msg = "当前场次奖励已全部领完，已自动停止挂宝\(avgSuffix)"
+                                self.log("挂宝", msg)
+                                self.notify(msg, kind: .reward)
+                                self.stopGuard(preserveCapturedSummary: true)
+                                shouldExitPollLoop = true
+                                break
+                            }
+                        }
+                        if !shouldExitPollLoop {
+                            let refreshedSnap = await coordinator.snapshot(includeWorkers: false)
+                            guard !Task.isCancelled,
+                                  self.guardSessionToken == sessionToken,
+                                  self.multiWatcher === coordinator else {
+                                break
+                            }
+                            self.applyTelemetrySnapshot(refreshedSnap)
+                        }
+                    }
+                    if shouldExitPollLoop { break }
                 } else {
-                    self.consecutiveAllClaimedPolls = 0
+                    self.consecutiveCompletedPollsByAccount.removeAll()
                 }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
     }
 
-    func stopGuard() {
+    private func applyTelemetrySnapshot(_ snap: MultiAccountWatchSnapshot) {
+        let preserveInitialWaiting = snap.lastRoomCheckAt == nil
+            && snap.totalAccepted == 0
+            && !snap.networkOffline
+            && roomInfo != nil
+            && roomInfo?.isLive == false
+        telemetry.apply(snap, preserveWaitingForLive: preserveInitialWaiting)
+    }
+
+    private func clearActiveGuardSessionMetadata() {
+        activeGuardRoomID = nil
+        activeGuardActivityURL = nil
+        activeGuardManualTaskIDs = []
+        activeGuardStageLabel = nil
+        for (_, task) in accountGuardMutationTasks {
+            task.cancel()
+        }
+        accountGuardMutationTasks.removeAll()
+        accountGuardMutationTokens.removeAll()
+    }
+
+    private func captureLastSessionSummary(completedAllRewards: Bool) {
+        guard let avg = telemetry.sessionAverageCreditRate, avg > 0 else { return }
+        let accountCount = max(
+            telemetry.activeAccountCount + completedInSessionAccountIDs.count,
+            max(1, participatingAccounts.count)
+        )
+        let minutes = telemetry.maxActiveWatchMinutes > 0
+            ? telemetry.maxActiveWatchMinutes
+            : telemetry.maxLocalElapsedMinutes
+        lastSessionSummary = LastSessionSummary(
+            roomScopeKey: currentRoomScopeKey,
+            averageRate: avg,
+            rateRange: telemetry.sessionAverageCreditRateRange,
+            activeMinutes: minutes,
+            accountCount: accountCount,
+            completedAllRewards: completedAllRewards,
+            finishedAt: Date()
+        )
+    }
+
+    func stopGuard(preserveCapturedSummary: Bool = false, scheduleNextStage: Bool = true) {
+        if !preserveCapturedSummary {
+            captureLastSessionSummary(completedAllRewards: false)
+        }
         guardSessionToken &+= 1
         startGuardTask?.cancel()
         startGuardTask = nil
         snapshotPollTask?.cancel()
         snapshotPollTask = nil
-        consecutiveAllClaimedPolls = 0
+        clearActiveGuardSessionMetadata()
+        completedInSessionAccountIDs.removeAll()
+        consecutiveCompletedPollsByAccount.removeAll()
+        guardSnapshotsByID.removeAll()
+        activeGuardAccountIDs.removeAll()
         sessionSuppressAutoStop = false
         endPreventSleep()
         let coordinator = multiWatcher
@@ -884,10 +1981,20 @@ final class Workspace {
                 _ = await coordinator.stop()
                 let remaining = await coordinator.drainEvents()
                 for item in remaining {
-                    log(item.event.category, item.event.message)
+                    let isAccountEvent = item.accountID > 0
+                    log(
+                        item.event.category,
+                        item.event.message,
+                        level: item.event.level,
+                        accountID: isAccountEvent ? item.accountID : nil,
+                        accountName: isAccountEvent ? item.accountName : nil
+                    )
                 }
                 log("挂宝", "挂宝已停止")
             }
+        }
+        if scheduleNextStage {
+            scheduleNextStageAutoStart()
         }
     }
 
@@ -896,10 +2003,239 @@ final class Workspace {
         return await coordinator.fetchAllWorkers()
     }
 
+    func setMainWindowVisible(_ visible: Bool) {
+        guard isMainWindowVisible != visible else { return }
+        isMainWindowVisible = visible
+        backgroundMemoryTrimTask?.cancel()
+        backgroundMemoryTrimTask = nil
+        if visible {
+            refreshIdleProgressIfStale()
+            return
+        }
+        stopPlayback()
+        activity = nil
+        if let flow = login {
+            flow.cancel()
+            login = nil
+        }
+        URLCache.shared.removeAllCachedResponses()
+        backgroundMemoryTrimTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let self, !self.isMainWindowVisible else { return }
+            URLCache.shared.removeAllCachedResponses()
+            Darwin.malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
     func stop() {
-        stopGuard()
+        backgroundMemoryTrimTask?.cancel()
+        backgroundMemoryTrimTask = nil
+        cancelIdleRefresh()
+        cancelNextStageAutoStart()
+        networkMonitor.stop()
+        wakeObserver.stop()
+        stopGuard(scheduleNextStage: false)
         endPreventSleep()
         stopPlayback()
+    }
+
+    // MARK: - Network, Wake & Next-Stage Scheduler
+
+    private func handleNetworkStatusChanged(isConnected: Bool) {
+        let offline = !isConnected
+        if isNetworkOffline != offline {
+            isNetworkOffline = offline
+        }
+        if offline {
+            cancelIdleRefreshRetry()
+            log("挂宝", "检测到网络连接已断开，等待网络恢复", level: "warning")
+            if guarding {
+                telemetry.networkOffline = true
+                telemetry.networkBadgeText = "网络已断开"
+                telemetry.summaryText = "网络已断开，等待恢复后自动重连"
+                if let watcher = multiWatcher {
+                    Task { await watcher.setNetworkAvailable(false) }
+                }
+            }
+        } else {
+            log("挂宝", "网络连接已恢复")
+            if !cookieHealthTransientFailedIDs.isEmpty {
+                refreshAllCookieHealth(only: cookieHealthTransientFailedIDs)
+            }
+            if guarding {
+                if let watcher = multiWatcher {
+                    Task { await watcher.setNetworkAvailable(true) }
+                }
+            } else if hasDueArmedNextStage {
+                scheduleNextStageAutoStart(forceReschedule: true)
+            } else {
+                refresh()
+                scheduleNextStageAutoStart(forceReschedule: true)
+            }
+        }
+    }
+
+    private func handleSystemWillSleep() {
+        if guarding {
+            log("挂宝", "系统即将休眠")
+        }
+    }
+
+    private func handleSystemWake() {
+        log("挂宝", "系统已从休眠唤醒，正在同步状态")
+        if !cookieHealthTransientFailedIDs.isEmpty && !isNetworkOffline {
+            refreshAllCookieHealth(only: cookieHealthTransientFailedIDs)
+        }
+        if guarding {
+            if let watcher = multiWatcher {
+                Task { await watcher.handleSystemWake() }
+            }
+        } else if hasDueArmedNextStage {
+            scheduleNextStageAutoStart(forceReschedule: true)
+        } else {
+            refresh()
+            scheduleNextStageAutoStart(forceReschedule: true)
+        }
+    }
+
+    private var hasDueArmedNextStage: Bool {
+        guard autoStartNextStage,
+              !guarding,
+              let armed = armedNextStage,
+              armed.scopeKey == currentRoomScopeKey else {
+            return false
+        }
+        return armed.targetDate <= Date()
+    }
+
+    private func cancelNextStageAutoStart() {
+        nextStageAutoStartTask?.cancel()
+        nextStageAutoStartTask = nil
+        armedNextStage = nil
+        executingArmedNextStageKey = nil
+    }
+
+    func scheduleNextStageAutoStart(forceReschedule: Bool = false) {
+        guard autoStartNextStage, !guarding, !accounts.isEmpty else {
+            cancelNextStageAutoStart()
+            return
+        }
+        if let executingKey = executingArmedNextStageKey, nextStageAutoStartTask != nil {
+            if armedNextStage?.key == executingKey {
+                return
+            }
+        }
+
+        if let armed = armedNextStage,
+           armed.scopeKey == currentRoomScopeKey,
+           armed.targetDate <= Date() {
+            if isNetworkOffline || roomID == nil {
+                nextStageAutoStartTask?.cancel()
+                nextStageAutoStartTask = nil
+                return
+            }
+            nextStageAutoStartTask?.cancel()
+            nextStageAutoStartTask = Task { [weak self] in
+                await self?.triggerArmedNextStage(armed)
+            }
+            return
+        }
+
+        guard let upcoming = nextUpcomingStage else {
+            cancelNextStageAutoStart()
+            return
+        }
+        let stage = ArmedNextStage(
+            scopeKey: currentRoomScopeKey,
+            label: upcoming.label,
+            startTimestamp: upcoming.startTimestamp
+        )
+        if !forceReschedule, armedNextStage == stage, nextStageAutoStartTask != nil {
+            return
+        }
+        nextStageAutoStartTask?.cancel()
+        executingArmedNextStageKey = nil
+        armedNextStage = stage
+
+        let targetDate = stage.targetDate
+        nextStageAutoStartTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let remaining = targetDate.timeIntervalSinceNow
+                if remaining <= 0 { break }
+                // Sleep in coarse chunks (up to 30m) far from target to minimize idle wakeups;
+                // SystemWakeObserver reschedules immediately after sleep/wake.
+                let chunk: TimeInterval = remaining > 600
+                    ? min(remaining - 60, 1800)
+                    : remaining
+                do {
+                    try await Task.sleep(for: .seconds(chunk))
+                } catch {
+                    return
+                }
+            }
+            await self?.triggerArmedNextStage(stage)
+        }
+    }
+
+    private func triggerArmedNextStage(_ stage: ArmedNextStage) async {
+        guard !Task.isCancelled,
+              autoStartNextStage,
+              !guarding,
+              armedNextStage == stage,
+              stage.scopeKey == currentRoomScopeKey else {
+            return
+        }
+        if roomID == nil || isNetworkOffline {
+            nextStageAutoStartTask = nil
+            executingArmedNextStageKey = nil
+            if isNetworkOffline {
+                log("挂宝", "下一场 \(stage.label) 已到开放时间，当前网络已断开，恢复后将自动开始挂宝", level: "warning")
+            }
+            return
+        }
+
+        executingArmedNextStageKey = stage.key
+        defer {
+            if executingArmedNextStageKey == stage.key {
+                executingArmedNextStageKey = nil
+                nextStageAutoStartTask = nil
+            }
+        }
+
+        log("挂宝", "下一场 \(stage.label) 已到开放时间，正在刷新进度并检查是否自动开始")
+        while refreshing, let existingRefresh = refreshTask {
+            await existingRefresh.value
+        }
+        guard !Task.isCancelled, autoStartNextStage, !guarding else { return }
+        if isNetworkOffline {
+            return
+        }
+        refresh()
+        while refreshing, let pendingRefresh = refreshTask {
+            await pendingRefresh.value
+        }
+        guard !Task.isCancelled,
+              autoStartNextStage,
+              !guarding,
+              !isClaiming else {
+            return
+        }
+        if isNetworkOffline {
+            return
+        }
+        if armedNextStage == stage {
+            armedNextStage = nil
+        }
+        if multiAccountSummary.unfinishedCount > 0 {
+            let text = "场次 \(stage.label) 已开放，已自动开始挂宝"
+            log("挂宝", text)
+            notify(text, kind: .liveStart)
+            startGuard()
+        } else {
+            executingArmedNextStageKey = nil
+            nextStageAutoStartTask = nil
+            scheduleNextStageAutoStart()
+        }
     }
 
     private func beginPreventSleep() {
@@ -920,8 +2256,35 @@ final class Workspace {
     // MARK: - Claiming & Manual Refresh
 
     func claimNow() {
+        let candidateAccounts = batchClaimAccounts
+        let scope = currentRoomScopeKey
+        let hasAnySynced = candidateAccounts.contains { acc in
+            guard let sync = accountSync[acc.id] else { return false }
+            return sync.lastSync != nil && sync.roomScopeKey == scope
+        }
+        let filteredTargets: [Account]
+        if hasAnySynced {
+            let withClaimable = candidateAccounts.filter { acc in
+                guard let sync = accountSync[acc.id],
+                      sync.lastSync != nil,
+                      sync.roomScopeKey == scope else { return false }
+                return sync.claimableCount > 0
+            }
+            if !withClaimable.isEmpty {
+                filteredTargets = withClaimable
+            } else {
+                let unsynced = candidateAccounts.filter { acc in
+                    guard let sync = accountSync[acc.id] else { return true }
+                    return sync.lastSync == nil || sync.roomScopeKey != scope
+                }
+                filteredTargets = unsynced.isEmpty ? candidateAccounts : unsynced
+            }
+        } else {
+            filteredTargets = candidateAccounts
+        }
+
         if guarding {
-            let targetIDs = Set(batchClaimAccounts.map(\.id))
+            let targetIDs = Set(filteredTargets.map(\.id))
             guard !targetIDs.isEmpty, let coordinator = multiWatcher else { return }
             Task {
                 await coordinator.claimCompletedTasks(accountIDs: targetIDs)
@@ -932,7 +2295,7 @@ final class Workspace {
 
         guard !oneShotClaiming, accountsClaimingSingle.isEmpty else { return }
         guard let targetRoomID = roomID else { return }
-        let targets = batchClaimAccounts
+        let targets = filteredTargets
         guard !targets.isEmpty else {
             message = "请先登录 B 站账号"
             return
@@ -941,7 +2304,9 @@ final class Workspace {
         oneShotClaiming = true
         let scopeKey = currentRoomScopeKey
         let manualIDs = Bilibili.taskIDs(taskInput)
+        let stageLabel = manualStageLabel
         let customActivityURL = Bilibili.officialURL(activityInput)
+        let claimPolicy = autoClaimPolicy
 
         Task {
             defer { oneShotClaiming = false }
@@ -950,7 +2315,8 @@ final class Workspace {
                     let cookies = try await CredentialStore.shared.load(acc.id)
                     guard accounts.contains(where: { $0.id == acc.id }), !accountsBeingRemoved.contains(acc.id) else { continue }
                     let header = SessionCookie.header(cookies)
-                    guard !header.isEmpty else { throw BiliError.signedOut }
+                    let inspected = BilibiliSigning.inspectCookieHealth(header)
+                    guard !header.isEmpty, inspected.hasSessdata else { throw BiliError.signedOut }
                     let watcher = LiveWatcher(options: WatchOptions(
                         accountID: acc.id,
                         accountName: acc.displayName,
@@ -959,7 +2325,9 @@ final class Workspace {
                         activityURL: customActivityURL,
                         autoClaim: false,
                         manualTaskIDs: manualIDs,
-                        watchThreads: 1
+                        watchThreads: 1,
+                        manualStageLabel: stageLabel,
+                        autoClaimPolicy: claimPolicy
                     ))
                     await watcher.claimCompletedTasks()
                     await watcher.awaitClaimForTest()
@@ -968,16 +2336,95 @@ final class Workspace {
                         var sync = accountSync[acc.id, default: AccountSync()]
                         sync.applyTasks(snap.allTasks, focused: snap.focusedGroup, scopeKey: scopeKey)
                         sync.lastSync = snap.lastTaskSync ?? sync.lastSync
+                        sync.lastAttemptAt = sync.lastSync ?? Date()
                         accountSync[acc.id] = sync
                     }
                     for ev in await watcher.drainEvents() {
-                        log(ev.category, "[\(acc.displayName)] \(ev.message)")
-                        if ev.notify { notify("[\(acc.displayName)] \(ev.message)", level: ev.level) }
+                        log(ev.category, ev.message, level: ev.level, accountID: acc.id, accountName: acc.displayName)
+                        if ev.notify {
+                            notify("[\(acc.displayName)] \(ev.message)", kind: notificationKind(for: ev), level: ev.level)
+                        }
                     }
                 } catch {
                     recordLoginIssue(error, for: acc.id)
-                    log("领奖", "[\(acc.displayName)] 领奖失败：\(error.localizedDescription)")
+                    log(
+                        "领奖",
+                        "领奖失败：\(error.localizedDescription)",
+                        level: "warning",
+                        accountID: acc.id,
+                        accountName: acc.displayName
+                    )
                 }
+            }
+        }
+    }
+
+    func claimAccountNow(_ uid: Int64) {
+        guard let acc = accounts.first(where: { $0.id == uid }),
+              !accountsBeingRemoved.contains(uid),
+              !isAccountClaiming(uid),
+              let targetRoomID = activeGuardRoomID ?? roomID else {
+            return
+        }
+        accountsClaimingSingle.insert(uid)
+        let scopeKey = currentRoomScopeKey
+        let manualIDs = guarding ? activeGuardManualTaskIDs : Bilibili.taskIDs(taskInput)
+        let stageLabel = guarding ? activeGuardStageLabel : manualStageLabel
+        let customActivityURL = guarding ? activeGuardActivityURL : Bilibili.officialURL(activityInput)
+        let claimPolicy = autoClaimPolicy
+
+        Task {
+            defer { accountsClaimingSingle.remove(uid) }
+            if let coordinator = multiWatcher, guarding,
+               activeGuardAccountIDs.contains(uid) || guardSnapshotsByID[uid] != nil {
+                await coordinator.claimCompletedTasks(accountIDs: [uid])
+                log("领奖", "已触发单账号领奖", accountID: acc.id, accountName: acc.displayName)
+                return
+            }
+
+            do {
+                let cookies = try await CredentialStore.shared.load(acc.id)
+                guard accounts.contains(where: { $0.id == acc.id }), !accountsBeingRemoved.contains(acc.id) else { return }
+                let header = SessionCookie.header(cookies)
+                let inspected = BilibiliSigning.inspectCookieHealth(header)
+                guard !header.isEmpty, inspected.hasSessdata else { throw BiliError.signedOut }
+                let watcher = LiveWatcher(options: WatchOptions(
+                    accountID: acc.id,
+                    accountName: acc.displayName,
+                    cookie: header,
+                    roomID: targetRoomID,
+                    activityURL: customActivityURL,
+                    autoClaim: false,
+                    manualTaskIDs: manualIDs,
+                    watchThreads: 1,
+                    manualStageLabel: stageLabel,
+                    autoClaimPolicy: claimPolicy
+                ))
+                await watcher.claimCompletedTasks()
+                await watcher.awaitClaimForTest()
+                let snap = await watcher.snapshot(includeWorkers: false)
+                if !snap.allTasks.isEmpty, currentRoomScopeKey == scopeKey, accounts.contains(where: { $0.id == acc.id }) {
+                    var sync = accountSync[acc.id, default: AccountSync()]
+                    sync.applyTasks(snap.allTasks, focused: snap.focusedGroup, scopeKey: scopeKey)
+                    sync.lastSync = snap.lastTaskSync ?? sync.lastSync
+                    sync.lastAttemptAt = sync.lastSync ?? Date()
+                    accountSync[acc.id] = sync
+                }
+                for ev in await watcher.drainEvents() {
+                    log(ev.category, ev.message, level: ev.level, accountID: acc.id, accountName: acc.displayName)
+                    if ev.notify {
+                        notify("[\(acc.displayName)] \(ev.message)", kind: notificationKind(for: ev), level: ev.level)
+                    }
+                }
+            } catch {
+                recordLoginIssue(error, for: acc.id)
+                log(
+                    "领奖",
+                    "领奖失败：\(error.localizedDescription)",
+                    level: "warning",
+                    accountID: acc.id,
+                    accountName: acc.displayName
+                )
             }
         }
     }
@@ -990,7 +2437,9 @@ final class Workspace {
         accountsClaimingSingle.insert(acc.id)
         let scopeKey = currentRoomScopeKey
         let manualIDs = Bilibili.taskIDs(taskInput)
+        let stageLabel = manualStageLabel
         let customActivityURL = Bilibili.officialURL(activityInput)
+        let claimPolicy = autoClaimPolicy
 
         Task {
             defer { accountsClaimingSingle.remove(acc.id) }
@@ -1007,6 +2456,7 @@ final class Workspace {
                         var sync = accountSync[acc.id, default: AccountSync()]
                         sync.applyTasks(accSnap.allTasks, focused: accSnap.focusedGroup, scopeKey: scopeKey)
                         sync.lastSync = accSnap.lastTaskSync ?? sync.lastSync
+                        sync.lastAttemptAt = sync.lastSync ?? Date()
                         accountSync[acc.id] = sync
                     }
                     return
@@ -1017,7 +2467,8 @@ final class Workspace {
                 let cookies = try await CredentialStore.shared.load(acc.id)
                 guard accounts.contains(where: { $0.id == acc.id }), !accountsBeingRemoved.contains(acc.id) else { return }
                 let header = SessionCookie.header(cookies)
-                guard !header.isEmpty else { throw BiliError.signedOut }
+                let inspected = BilibiliSigning.inspectCookieHealth(header)
+                guard !header.isEmpty, inspected.hasSessdata else { throw BiliError.signedOut }
                 let watcher = LiveWatcher(options: WatchOptions(
                     accountID: acc.id,
                     accountName: acc.displayName,
@@ -1026,7 +2477,9 @@ final class Workspace {
                     activityURL: customActivityURL,
                     autoClaim: false,
                     manualTaskIDs: manualIDs,
-                    watchThreads: 1
+                    watchThreads: 1,
+                    manualStageLabel: stageLabel,
+                    autoClaimPolicy: claimPolicy
                 ))
                 await watcher.claimSingleTask(taskID: node.id, isActivityTask: node.isActivityTask)
                 let snap = await watcher.snapshot(includeWorkers: false)
@@ -1035,23 +2488,150 @@ final class Workspace {
                     var sync = accountSync[acc.id, default: AccountSync()]
                     sync.applyTasks(snap.allTasks, focused: snap.focusedGroup, scopeKey: scopeKey)
                     sync.lastSync = snap.lastTaskSync ?? Date()
+                    sync.lastAttemptAt = sync.lastSync
                     accountSync[acc.id] = sync
                 }
                 for ev in await watcher.drainEvents() {
-                    log(ev.category, "[\(acc.displayName)] \(ev.message)")
-                    if ev.notify { notify("[\(acc.displayName)] \(ev.message)", level: ev.level) }
+                    log(ev.category, ev.message, level: ev.level, accountID: acc.id, accountName: acc.displayName)
+                    if ev.notify {
+                        notify("[\(acc.displayName)] \(ev.message)", kind: notificationKind(for: ev), level: ev.level)
+                    }
                 }
             } catch {
                 recordLoginIssue(error, for: acc.id)
-                log("领奖", "[\(acc.displayName)] 领取失败：\(node.rewardDisplayTitle)：\(error.localizedDescription)")
+                log(
+                    "领奖",
+                    "领取失败：\(node.rewardDisplayTitle)：\(error.localizedDescription)",
+                    level: "warning",
+                    accountID: acc.id,
+                    accountName: acc.displayName
+                )
+            }
+        }
+    }
+
+    private var refreshTargetAccounts: [Account] {
+        var targets = accounts.filter {
+            !accountsBeingRemoved.contains($0.id) && (syncedAccounts.contains($0.id) || $0.id == selectedID)
+        }
+        if targets.isEmpty, let current = account, !accountsBeingRemoved.contains(current.id) {
+            targets = [current]
+        }
+        return targets
+    }
+
+    private func cancelIdleRefreshRetry(resetAttempt: Bool = true) {
+        idleRefreshRetryTask?.cancel()
+        idleRefreshRetryTask = nil
+        if resetAttempt {
+            idleRefreshRetryAttempt = 0
+        }
+    }
+
+    private func scheduleIdleRefreshRetry(expectedScopeKey: String) {
+        let retryDelays: [TimeInterval] = [2.0, 5.0, 12.0]
+        guard idleRefreshRetryAttempt < retryDelays.count,
+              !guarding,
+              !isNetworkOffline,
+              roomID != nil,
+              currentRoomScopeKey == expectedScopeKey else {
+            return
+        }
+        let delay = retryDelays[idleRefreshRetryAttempt]
+        idleRefreshRetryAttempt += 1
+        idleRefreshRetryTask?.cancel()
+        idleRefreshRetryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(delay))
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  !self.guarding,
+                  !self.isNetworkOffline,
+                  self.currentRoomScopeKey == expectedScopeKey else {
+                return
+            }
+            self.idleRefreshRetryTask = nil
+            if !self.cookieHealthTransientFailedIDs.isEmpty {
+                self.refreshAllCookieHealth(only: self.cookieHealthTransientFailedIDs)
+            }
+            if !self.refreshing {
+                self.performRefresh(isAutomaticRetry: true)
+            }
+        }
+    }
+
+    private func cancelIdleRefresh() {
+        cancelIdleRefreshRetry()
+        refreshToken &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        pendingRefreshAfterCurrent = false
+        inFlightRefreshAccountIDs.removeAll()
+        inFlightRefreshScopeKey = ""
+        refreshing = false
+        for uid in accountSync.keys {
+            if accountSync[uid]?.syncing == true {
+                accountSync[uid]?.syncing = false
             }
         }
     }
 
     func refreshIdleProgressIfStale() {
-        guard !guarding, account != nil else { return }
-        if let date = currentLastSync, Date().timeIntervalSince(date) < Double(defaultPollSeconds) { return }
-        refresh()
+        guard !guarding, roomID != nil else { return }
+        if !cookieHealthTransientFailedIDs.isEmpty && !isNetworkOffline {
+            refreshAllCookieHealth(only: cookieHealthTransientFailedIDs)
+        }
+        let targets = refreshTargetAccounts
+        guard !targets.isEmpty else { return }
+        let scope = currentRoomScopeKey
+        let now = Date()
+        var states: [Int64: IdleSyncAccountState] = [:]
+        states.reserveCapacity(targets.count)
+        for acc in targets {
+            let needsLogin = accountsNeedingLogin.contains(acc.id)
+            if let sync = accountSync[acc.id], sync.roomScopeKey == scope {
+                let syncedInScope = sync.lastSync != nil
+                let fresh = syncedInScope ? isSyncFreshForCurrentDay(sync, now: now) : false
+                states[acc.id] = IdleSyncAccountState(
+                    syncedInCurrentScope: syncedInScope,
+                    isFreshForCurrentDay: fresh,
+                    lastSync: sync.lastSync,
+                    lastAttemptAt: sync.lastAttemptAt ?? sync.lastSync,
+                    hasIssue: sync.issue?.isEmpty == false,
+                    needsLogin: needsLogin
+                )
+            } else if needsLogin {
+                states[acc.id] = IdleSyncAccountState(
+                    syncedInCurrentScope: false,
+                    isFreshForCurrentDay: false,
+                    lastSync: nil,
+                    lastAttemptAt: nil,
+                    hasIssue: true,
+                    needsLogin: true
+                )
+            }
+        }
+
+        switch IdleRefreshPlanner.decide(
+            targetAccountIDs: targets.map(\.id),
+            states: states,
+            now: now,
+            staleInterval: Double(defaultPollSeconds),
+            refreshing: refreshing,
+            inFlightAccountIDs: inFlightRefreshAccountIDs,
+            inFlightScopeMatches: inFlightRefreshScopeKey == scope,
+            roomInfoAvailable: roomInfo != nil
+        ) {
+        case .none:
+            return
+        case .startNow:
+            refresh()
+        case .queueFollowUp:
+            pendingRefreshAfterCurrent = true
+        }
     }
 
     func refreshAtBilibiliDayBoundary() async {
@@ -1070,12 +2650,24 @@ final class Workspace {
     }
 
     func refresh() {
+        performRefresh(isAutomaticRetry: false)
+    }
+
+    private func performRefresh(isAutomaticRetry: Bool) {
         if let coordinator = multiWatcher, guarding {
             Task { await coordinator.refreshProgressOnce() }
             return
         }
-        guard let id = roomID, !refreshing else { return }
+        guard let id = roomID else { return }
+        if refreshing {
+            pendingRefreshAfterCurrent = true
+            return
+        }
+        cancelIdleRefreshRetry(resetAttempt: !isAutomaticRetry)
+        refreshToken &+= 1
+        let token = refreshToken
         refreshing = true
+        pendingRefreshAfterCurrent = false
         actionMessage = nil
         let typed = Bilibili.taskIDs(taskInput)
         let discoveryURL = activityURL ?? Bilibili.roomURL(id)
@@ -1088,26 +2680,49 @@ final class Workspace {
             accountSync.removeAll()
         }
 
-        var participants = accounts.filter { syncedAccounts.contains($0.id) || $0.id == selectedID }
-        if participants.isEmpty, let current = account { participants = [current] }
-        let uids = participants.map(\.id)
+        let uids = refreshTargetAccounts.map(\.id)
+        inFlightRefreshAccountIDs = Set(uids)
+        inFlightRefreshScopeKey = scopeKey
 
         refreshTask = Task {
+            var hadTransientError = false
             defer {
-                if !Task.isCancelled {
-                    refreshing = false
+                if self.refreshToken == token {
                     for uid in uids { accountSync[uid]?.syncing = false }
+                    refreshing = false
+                    inFlightRefreshAccountIDs.removeAll()
+                    inFlightRefreshScopeKey = ""
+                    let shouldFollowUp = pendingRefreshAfterCurrent && !Task.isCancelled && !guarding && roomID != nil
+                    pendingRefreshAfterCurrent = false
+                    if shouldFollowUp {
+                        performRefresh(isAutomaticRetry: false)
+                    } else if !Task.isCancelled {
+                        scheduleNextStageAutoStart()
+                        if hadTransientError {
+                            scheduleIdleRefreshRetry(expectedScopeKey: scopeKey)
+                        } else {
+                            cancelIdleRefreshRetry(resetAttempt: true)
+                        }
+                    }
                 }
             }
 
             let anonClient = LiveBilibiliClient(cookieHeader: "")
             defer { Task { await anonClient.close() } }
 
-            if let info = try? await anonClient.getRoomInfo(roomID: id), info.roomID > 0 {
-                self.roomInfo = info
-                self.recordRecentRoom(info)
+            do {
+                let info = try await anonClient.getRoomInfo(roomID: id)
+                guard self.refreshToken == token && !Task.isCancelled else { return }
+                if info.roomID > 0 {
+                    self.roomInfo = info
+                    self.recordRecentRoom(info)
+                }
+            } catch {
+                if BilibiliNetworkRetry.isTransientTransportError(error) {
+                    hadTransientError = true
+                }
             }
-            guard !uids.isEmpty else { return }
+            guard self.refreshToken == token && !Task.isCancelled, !uids.isEmpty else { return }
 
             let discovery: ActivityDiscoveryResult?
             let taskIDs: [String]
@@ -1122,6 +2737,7 @@ final class Workspace {
                 } else {
                     do {
                         let fetched = try await anonClient.discoverLiveActivityTasks(roomID: id, activityURL: Bilibili.officialURL(activityInput))
+                        guard self.refreshToken == token && !Task.isCancelled else { return }
                         cachedDiscovery = fetched
                         discoveredAt = Date()
                         discoveredAtURL = discoveryURL
@@ -1129,15 +2745,28 @@ final class Workspace {
                         discovery = fetched
                         taskIDs = fetched.trackingTaskIDs
                     } catch {
+                        guard self.refreshToken == token && !Task.isCancelled else { return }
+                        if BilibiliNetworkRetry.isTransientTransportError(error) {
+                            hadTransientError = true
+                        }
                         let issue = (error as? LocalizedError)?.errorDescription ?? "暂时未读取到活动信息，稍后重试"
+                        let attemptAt = Date()
+                        if uids.contains(where: { accountSync[$0]?.issue != issue }) {
+                            log("奖励", issue)
+                        }
                         for uid in uids {
-                            if accountSync[uid]?.issue != issue { log("奖励", issue) }
-                            accountSync[uid, default: AccountSync()].issue = issue
+                            var sync = accountSync[uid, default: AccountSync()]
+                            sync.roomScopeKey = scopeKey
+                            sync.lastAttemptAt = attemptAt
+                            sync.issue = issue
+                            accountSync[uid] = sync
                         }
                         return
                     }
                 }
             }
+
+            guard self.refreshToken == token && !Task.isCancelled else { return }
 
             var metaByID: [String: ActivityTaskNode] = [:]
             if let discovery {
@@ -1155,7 +2784,8 @@ final class Workspace {
                 do {
                     let cookies = try await CredentialStore.shared.load(uid)
                     let header = SessionCookie.header(cookies)
-                    guard !header.isEmpty else { throw BiliError.signedOut }
+                    let inspected = BilibiliSigning.inspectCookieHealth(header)
+                    guard !header.isEmpty, inspected.hasSessdata else { throw BiliError.signedOut }
                     let client = LiveBilibiliClient(cookieHeader: header)
                     defer { Task { await client.close() } }
                     let result = try await client.getActivityTaskProgress(taskIDs: taskIDs)
@@ -1164,21 +2794,31 @@ final class Workspace {
                     return .failure(error)
                 }
             }, receive: { [weak self] uid, result in
-                guard let self, scopeKey == currentRoomScopeKey else { return }
+                guard let self,
+                      self.refreshToken == token,
+                      !Task.isCancelled,
+                      !self.guarding,
+                      scopeKey == currentRoomScopeKey,
+                      self.accounts.contains(where: { $0.id == uid }),
+                      !self.accountsBeingRemoved.contains(uid) else { return }
                 var sync = accountSync[uid, default: AccountSync()]
                 sync.syncing = false
+                let attemptAt = Date()
+                sync.lastAttemptAt = attemptAt
                 let name = accounts.first { $0.id == uid }?.displayName ?? String(uid)
                 switch result {
                 case .success(let payload):
                     let enriched = ActivityParser.activityProgressNodes(payload.nodes, metadataByID: metaByID)
                     let nowTs = payload.serverTime ?? Date().timeIntervalSince1970
                     let focused = ActivityParser.focusTaskNodes(enriched, nowTimestamp: nowTs, manualStageLabel: manualStageLabel)
-                    accountsNeedingLogin.remove(uid)
                     if focused.hasReportedProgress {
+                        if statusByID[uid] != "账号不匹配" {
+                            accountsNeedingLogin.remove(uid)
+                        }
                         sync.applyTasks(enriched, focused: focused, scopeKey: scopeKey)
-                        sync.lastSync = Date()
+                        sync.lastSync = attemptAt
                         sync.issue = nil
-                        log("奖励", "\(name) 已更新 \(focused.nodes.count) 项奖励进度")
+                        log("奖励", "已更新 \(focused.nodes.count) 项奖励进度", accountID: uid, accountName: name)
                     } else {
                         let today = ActivityParser.bilibiliDay(containing: Date(timeIntervalSince1970: nowTs))
                         let previousDay = sync.lastSync.map(ActivityParser.bilibiliDay(containing:))
@@ -1186,13 +2826,19 @@ final class Workspace {
                             && (focused.nodes.isEmpty || sync.focusedGroup?.groupLabel == focused.groupLabel)
                         if !keepConfirmed {
                             sync.applyTasks(enriched, focused: focused, scopeKey: scopeKey)
+                            sync.roomScopeKey = scopeKey
                             sync.lastSync = nil
                         }
                         let issue = "B 站暂未返回当前场次进度"
-                        if sync.issue != issue { log("奖励", "\(name) · \(issue)") }
+                        if sync.issue != issue {
+                            log("奖励", issue, accountID: uid, accountName: name)
+                        }
                         sync.issue = issue
                     }
                 case .failure(let error):
+                    if BilibiliNetworkRetry.isTransientTransportError(error) {
+                        hadTransientError = true
+                    }
                     let issue = (error as? LocalizedError)?.errorDescription ?? "同步失败，请稍后重试"
                     let knownTasks = sync.roomScopeKey == scopeKey ? sync.allTasks : []
                     let enriched = ActivityParser.activityProgressNodes(knownTasks, metadataByID: metaByID)
@@ -1200,7 +2846,10 @@ final class Workspace {
                         let focused = ActivityParser.focusTaskNodes(enriched, manualStageLabel: manualStageLabel)
                         sync.applyTasks(enriched, focused: focused, scopeKey: scopeKey)
                     }
-                    if sync.issue != issue { log("奖励", "\(name) · \(issue)") }
+                    sync.roomScopeKey = scopeKey
+                    if sync.issue != issue {
+                        log("奖励", issue, level: "warning", accountID: uid, accountName: name)
+                    }
                     sync.issue = issue
                     recordLoginIssue(error, for: uid)
                 }
@@ -1218,8 +2867,7 @@ final class Workspace {
         discoveredAt = nil
         cachedDiscovery = nil
         detectedIDs = []
-        refreshTask?.cancel()
-        refreshing = false
+        cancelIdleRefresh()
         refresh()
     }
 
@@ -1232,6 +2880,8 @@ final class Workspace {
         guard url.isEmpty || Bilibili.officialURL(url) != nil else { return false }
         activityInput = url
         taskInput = tasks.trimmingCharacters(in: .whitespacesAndNewlines)
+        saveCurrentRoomProfile()
+        cancelNextStageAutoStart()
         if roomID != nil { rediscover() }
         return true
     }
@@ -1332,36 +2982,90 @@ final class Workspace {
         }
     }
 
-    func log(_ category: String, _ text: String) {
-        let normalized: String
-        switch category {
-        case "直播", "计时": normalized = "挂宝"
-        case "活动": normalized = "奖励"
-        default: normalized = category
+    private func notificationKind(for event: WatchLogEvent) -> NotificationKind {
+        switch event.category {
+        case "领奖", "奖励", "活动":
+            return .reward
+        case "账号":
+            return .accountIssue
+        case "挂宝", "直播", "计时":
+            if (event.level == "warning" || event.level == "error") && event.message.contains("登录") {
+                return .accountIssue
+            }
+            return .liveStart
+        default:
+            return (event.level == "warning" || event.level == "error") ? .accountIssue : .general
         }
-        logs.append(LogEntry(category: normalized, message: text))
-        if logs.count > 500 { logs.removeFirst(logs.count - 500) }
     }
 
-    func setLocalNotificationsEnabled(_ enabled: Bool) {
-        localNotifications = enabled
-        guard enabled else { return }
-        Task {
-            let granted = try? await UNUserNotificationCenter.current()
-                .requestAuthorization(options: [.alert, .sound])
-            if granted != true {
-                localNotifications = false
+    private func handleDrainedEvents(_ events: [AccountLogEvent], multiAccount: Bool) {
+        for item in events {
+            let isAccountEvent = item.accountID > 0
+            log(
+                item.event.category,
+                item.event.message,
+                level: item.event.level,
+                accountID: isAccountEvent ? item.accountID : nil,
+                accountName: isAccountEvent ? item.accountName : nil
+            )
+            if item.event.notify {
+                let prefix = (multiAccount && isAccountEvent) ? "[\(item.accountName)] " : ""
+                notify(
+                    prefix + item.event.message,
+                    kind: notificationKind(for: item.event),
+                    level: item.event.level
+                )
             }
         }
     }
 
-    func notify(_ text: String, level: String = "info") {
-        let wantsSystem = localNotifications
-        guard wantsSystem else { return }
+    func log(
+        _ category: String,
+        _ text: String,
+        level: String = "info",
+        accountID: Int64? = nil,
+        accountName: String? = nil
+    ) {
+        let normalized: String
+        switch category {
+        case "直播", "计时", "网络": normalized = "挂宝"
+        case "活动": normalized = "奖励"
+        default: normalized = category
+        }
+        logs.append(LogEntry(
+            category: normalized,
+            message: text,
+            level: level,
+            accountID: accountID,
+            accountName: accountName
+        ))
+        if logs.count > 500 { logs.removeFirst(logs.count - 500) }
+    }
+
+    func setLocalNotificationsEnabled(_ enabled: Bool) {
+        notificationPrefs.enabled = enabled
+    }
+
+    private func requestNotificationAuthorization() {
+        Task {
+            let granted = try? await UNUserNotificationCenter.current()
+                .requestAuthorization(options: [.alert, .sound])
+            if granted != true {
+                notificationPrefs.enabled = false
+                log("通知", "系统未授予通知权限，请在系统设置中允许通知", level: "warning")
+            }
+        }
+    }
+
+    func notify(_ text: String, kind: NotificationKind = .general, level: String = "info") {
+        guard notificationPrefs.shouldNotify(kind) else { return }
         Task {
             let content = UNMutableNotificationContent()
             content.title = AppMetadata.appName
             content.body = text
+            if level == "warning" || level == "error" || kind == .reward || kind == .liveStart {
+                content.sound = .default
+            }
             try? await UNUserNotificationCenter.current().add(
                 UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
             )

@@ -12,6 +12,8 @@ public struct GuardActionInput: Sendable, Equatable {
     public let claimableCount: Int
     public let isClaiming: Bool
     public let autoStopWhenCompleted: Bool
+    public let allParticipatingNeedLogin: Bool
+    public let roomIsOffline: Bool
 
     public init(
         accountCount: Int,
@@ -23,7 +25,9 @@ public struct GuardActionInput: Sendable, Equatable {
         unfinishedParticipatingCount: Int,
         claimableCount: Int,
         isClaiming: Bool,
-        autoStopWhenCompleted: Bool
+        autoStopWhenCompleted: Bool,
+        allParticipatingNeedLogin: Bool? = nil,
+        roomIsOffline: Bool = false
     ) {
         self.accountCount = accountCount
         self.guarding = guarding
@@ -35,6 +39,8 @@ public struct GuardActionInput: Sendable, Equatable {
         self.claimableCount = claimableCount
         self.isClaiming = isClaiming
         self.autoStopWhenCompleted = autoStopWhenCompleted
+        self.allParticipatingNeedLogin = allParticipatingNeedLogin ?? (selectedAccountNeedsLogin && accountCount <= 1)
+        self.roomIsOffline = roomIsOffline
     }
 }
 
@@ -57,19 +63,23 @@ public struct GuardActionPresentation: Sendable, Equatable {
     public let showForceStartMenuAction: Bool
     /// True when all participating accounts have claimed everything for the active stage and guarding is idle.
     public let showsCompletedBadge: Bool
+    /// True when the target room is known and currently offline (not live), so idle start CTA can label waiting-for-live mode.
+    public let roomIsOffline: Bool
 
     public init(
         primary: GuardPrimaryAction,
         secondaryClaimCount: Int? = nil,
         isClaimingSecondary: Bool = false,
         showForceStartMenuAction: Bool = false,
-        showsCompletedBadge: Bool = false
+        showsCompletedBadge: Bool = false,
+        roomIsOffline: Bool = false
     ) {
         self.primary = primary
         self.secondaryClaimCount = secondaryClaimCount
         self.isClaimingSecondary = isClaimingSecondary
         self.showForceStartMenuAction = showForceStartMenuAction
         self.showsCompletedBadge = showsCompletedBadge
+        self.roomIsOffline = roomIsOffline
     }
 }
 
@@ -88,7 +98,7 @@ public struct UpcomingStageInfo: Sendable, Equatable {
 public enum GuardActionResolver: Sendable {
     public static func resolve(_ input: GuardActionInput) -> GuardActionPresentation {
         if input.accountCount <= 0 {
-            return GuardActionPresentation(primary: .signIn)
+            return GuardActionPresentation(primary: .signIn, roomIsOffline: input.roomIsOffline)
         }
 
         if input.guarding {
@@ -96,17 +106,19 @@ public enum GuardActionResolver: Sendable {
             return GuardActionPresentation(
                 primary: .stopGuard,
                 secondaryClaimCount: showClaim ? input.claimableCount : nil,
-                isClaimingSecondary: input.isClaiming
+                isClaimingSecondary: input.isClaiming,
+                roomIsOffline: input.roomIsOffline
             )
         }
 
-        if input.selectedAccountNeedsLogin {
-            return GuardActionPresentation(primary: .relogin)
+        if input.selectedAccountNeedsLogin && (input.allParticipatingNeedLogin || input.unfinishedParticipatingCount == 0) {
+            return GuardActionPresentation(primary: .relogin, roomIsOffline: input.roomIsOffline)
         }
 
         if input.allParticipatingWatchCompleted && (input.claimableCount > 0 || input.isClaiming) {
             return GuardActionPresentation(
-                primary: .claimAllPrimary(count: input.claimableCount, claiming: input.isClaiming)
+                primary: .claimAllPrimary(count: input.claimableCount, claiming: input.isClaiming),
+                roomIsOffline: input.roomIsOffline
             )
         }
 
@@ -115,24 +127,27 @@ public enum GuardActionResolver: Sendable {
                 return GuardActionPresentation(
                     primary: .completedResting,
                     showForceStartMenuAction: true,
-                    showsCompletedBadge: true
+                    showsCompletedBadge: true,
+                    roomIsOffline: input.roomIsOffline
                 )
             } else {
                 return GuardActionPresentation(
                     primary: .standbyWatch,
-                    showsCompletedBadge: true
+                    showsCompletedBadge: true,
+                    roomIsOffline: input.roomIsOffline
                 )
             }
         }
 
-        let remainingAccounts = (input.selectedAccountAllClaimed && input.unfinishedParticipatingCount > 0)
+        let remainingAccounts = ((input.selectedAccountAllClaimed || input.selectedAccountNeedsLogin) && input.unfinishedParticipatingCount > 0)
             ? input.unfinishedParticipatingCount
             : nil
         let showClaim = input.claimableCount > 0 || input.isClaiming
         return GuardActionPresentation(
             primary: .startGuard(remainingAccounts: remainingAccounts),
             secondaryClaimCount: showClaim ? input.claimableCount : nil,
-            isClaimingSecondary: input.isClaiming
+            isClaimingSecondary: input.isClaiming,
+            roomIsOffline: input.roomIsOffline
         )
     }
 
