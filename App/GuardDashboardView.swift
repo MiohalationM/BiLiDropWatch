@@ -1043,7 +1043,7 @@ struct GuardDashboardView: View {
                         if model.canSelectCurrentStage {
                             Picker("当前场次", selection: Binding(
                                 get: { model.manualStageLabel },
-                                set: model.setCurrentStage
+                                set: { model.setCurrentStage($0) }
                             )) {
                                 Text("自动判断").tag(String?.none)
                                 ForEach(stages) { stage in
