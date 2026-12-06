@@ -1516,4 +1516,127 @@ struct LifecycleAndEnhancementTests {
         }
         #expect(await authCounter.count == 1)
     }
+
+    // MARK: 8. Auto-Start On Live Planner & Flicker-Free Auto-Claim Presentation
+
+    @Test func autoStartMonitorPlannerHandlesAllLiveOfflineCompletedAndPausedStates() {
+        let nextBoundary = Date(timeIntervalSince1970: 1_796_572_805)
+
+        // Disabled -> idle
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: false, guarding: false, claiming: false, networkOffline: false,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: true,
+            hasConfirmedUnfinished: true, allParticipatingClaimed: false,
+            manuallyPausedCurrentStage: false, nextBoundaryDate: nextBoundary, nextStageLabel: "DAY5"
+        )) == .idle)
+
+        // Already guarding or offline -> idle
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: true, guarding: true, claiming: false, networkOffline: false,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: true,
+            hasConfirmedUnfinished: true, allParticipatingClaimed: false,
+            manuallyPausedCurrentStage: false, nextBoundaryDate: nextBoundary
+        )) == .idle)
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: true, guarding: false, claiming: false, networkOffline: true,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: true,
+            hasConfirmedUnfinished: true, allParticipatingClaimed: false,
+            manuallyPausedCurrentStage: false, nextBoundaryDate: nextBoundary
+        )) == .idle)
+
+        // App restarted after midnight while today's stage is unfinished and room is offline -> poll lightly for live
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: true, guarding: false, claiming: false, networkOffline: false,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: false,
+            hasConfirmedUnfinished: true, allParticipatingClaimed: false,
+            manuallyPausedCurrentStage: false, nextBoundaryDate: nextBoundary
+        )) == .pollForLive(interval: 60.0))
+
+        // Room is live AND progress is confirmed unfinished -> start immediately
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: true, guarding: false, claiming: false, networkOffline: false,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: true,
+            hasConfirmedUnfinished: true, allParticipatingClaimed: false,
+            manuallyPausedCurrentStage: false, nextBoundaryDate: nextBoundary
+        )) == .startNow)
+
+        // Room is live on cold launch before progress sync finishes -> wait/poll instead of false-starting on an already-claimed stage
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: true, guarding: false, claiming: false, networkOffline: false,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: true,
+            hasConfirmedUnfinished: false, allParticipatingClaimed: false,
+            manuallyPausedCurrentStage: false, nextBoundaryDate: nextBoundary
+        )) == .pollForLive(interval: 60.0))
+
+        // Current stage 100% claimed -> zero room polling, sleep cleanly until next boundary
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: true, guarding: false, claiming: false, networkOffline: false,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: true,
+            hasConfirmedUnfinished: false, allParticipatingClaimed: true,
+            manuallyPausedCurrentStage: false, nextBoundaryDate: nextBoundary, nextStageLabel: "DAY5"
+        )) == .waitForNextBoundary(targetDate: nextBoundary, stageLabel: "DAY5"))
+
+        // User explicitly stopped during current live stage -> respect pause until next boundary
+        #expect(AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: true, guarding: false, claiming: false, networkOffline: false,
+            hasRoom: true, hasEligibleAccounts: true, roomIsLive: true,
+            hasConfirmedUnfinished: true, allParticipatingClaimed: false,
+            manuallyPausedCurrentStage: true, nextBoundaryDate: nextBoundary, nextStageLabel: "DAY5"
+        )) == .waitForNextBoundary(targetDate: nextBoundary, stageLabel: "DAY5"))
+    }
+
+    @Test func autoClaimSuppressesTransientSecondaryClaimButtonAndHighlightsDuringGuarding() {
+        let steadyHero = GuardActionResolver.resolve(GuardActionInput(
+            accountCount: 2,
+            guarding: true,
+            selectedAccountNeedsLogin: false,
+            selectedAccountAllClaimed: false,
+            allParticipatingClaimed: false,
+            allParticipatingWatchCompleted: false,
+            unfinishedParticipatingCount: 2,
+            claimableCount: 1,
+            isClaiming: true,
+            autoStopWhenCompleted: true,
+            suppressSecondaryClaimButton: true
+        ))
+        #expect(steadyHero.primary == .stopGuard)
+        #expect(steadyHero.secondaryClaimCount == nil)
+
+        // When auto-claim is disabled or failed (suppressSecondaryClaimButton == false), surface manual CTA.
+        let manualHero = GuardActionResolver.resolve(GuardActionInput(
+            accountCount: 2,
+            guarding: true,
+            selectedAccountNeedsLogin: false,
+            selectedAccountAllClaimed: false,
+            allParticipatingClaimed: false,
+            allParticipatingWatchCompleted: false,
+            unfinishedParticipatingCount: 2,
+            claimableCount: 1,
+            isClaiming: false,
+            autoStopWhenCompleted: true,
+            suppressSecondaryClaimButton: false
+        ))
+        #expect(manualHero.primary == .stopGuard)
+        #expect(manualHero.secondaryClaimCount == 1)
+
+        // Menu bar and account chip stay steady on watch minutes while auto-claim handles claimable tier silently.
+        let acc = AccountProgressInput(
+            accountID: 1,
+            accountName: "A",
+            participating: true,
+            synced: true,
+            isSyncFreshForCurrentDay: true,
+            running: true,
+            claiming: true,
+            currentMinutes: 60,
+            targetMinutes: 240,
+            hasConfirmedProgress: true,
+            claimableCount: 1
+        )
+        let summary = MultiAccountProgressEvaluator.summarize([acc])
+        #expect(summary.menuBarStatusText(guarding: true, selected: acc, suppressClaimableHighlight: true) == "60/240m")
+        #expect(summary.menuBarStatusText(guarding: true, selected: acc, suppressClaimableHighlight: false) == "可领 1")
+        #expect(MultiAccountProgressSummary.quickSummary(for: acc, guarding: true, suppressClaimableHighlight: true) == "60/240m")
+        #expect(MultiAccountProgressSummary.quickSummary(for: acc, guarding: true, suppressClaimableHighlight: false) == "1 项可领")
+    }
 }

@@ -156,13 +156,18 @@ struct GuardDashboardView: View {
 
             // Middle visual-center progress hero
             HStack(alignment: .center, spacing: 20) {
-                WatchProgressRing(stats: stats)
+                WatchProgressRing(
+                    stats: stats,
+                    highlightClaimable: model.needsManualClaimAttention
+                )
 
                 VStack(alignment: .leading, spacing: 6) {
                     HeroRunningEyebrowView(
                         telemetry: model.telemetry,
                         isGuarding: model.guarding,
                         networkOffline: model.uiNetworkOffline,
+                        isAutoClaiming: model.isAutoClaimingInBackground,
+                        highlightClaimable: model.needsManualClaimAttention,
                         stats: stats
                     )
                     Text(progressHeadline(stats: stats))
@@ -230,9 +235,9 @@ struct GuardDashboardView: View {
 
     private func heroAccentColor(stats: OverallWatchProgress) -> Color {
         if model.uiNetworkOffline { return .orange }
-        if model.uiIsWaitingForLive && !stats.allClaimed && stats.claimableCount == 0 { return .indigo }
+        if model.uiIsWaitingForLive && !stats.allClaimed && !model.needsManualClaimAttention { return .indigo }
         if model.guarding || stats.allClaimed || stats.allCompleted { return .green }
-        if stats.claimableCount > 0 { return .orange }
+        if model.needsManualClaimAttention { return .orange }
         return .accentColor
     }
 
@@ -297,9 +302,6 @@ struct GuardDashboardView: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 8) {
-                    if model.nextUpcomingStage != nil {
-                        nextStageAutoStartPill
-                    }
                     Button(model.refreshing ? "刷新中…" : "刷新", action: model.refresh)
                         .dashboardActionButton()
                         .controlSize(.small)
@@ -419,7 +421,7 @@ struct GuardDashboardView: View {
             HStack(spacing: 12) {
                 if case .stopGuard = state.primary {
                     Button {
-                        model.stopGuard()
+                        model.stopGuard(userInitiated: true)
                     } label: {
                         Label("停止挂宝", systemImage: "stop.fill")
                             .font(.body.weight(.semibold))
@@ -471,41 +473,6 @@ struct GuardDashboardView: View {
                 }
             }
         }
-    }
-
-    private var nextStageAutoStartPill: some View {
-        let isOn = model.autoStartNextStage
-        return Button {
-            model.autoStartNextStage.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isOn ? "alarm.fill" : "alarm")
-                    .font(.caption2.weight(.semibold))
-                Text("下场自动开始")
-                    .font(.caption.weight(.medium))
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(
-                isOn ? Color.green.opacity(scheme == .dark ? 0.22 : 0.16) : Color.primary.opacity(0.06),
-                in: Capsule()
-            )
-            .overlay {
-                Capsule().strokeBorder(
-                    isOn ? Color.green.opacity(0.45) : Color.primary.opacity(0.09),
-                    lineWidth: 0.75
-                )
-            }
-            .foregroundStyle(isOn ? Color.green : Color.secondary)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .help(isOn
-            ? "已开启：下一场开放时自动刷新并开始挂宝（未开播则自动等待开播）"
-            : "开启后，下一场开放时自动刷新并开始挂宝")
-        .accessibilityLabel("下场自动开始")
-        .accessibilityValue(isOn ? "已开启" : "已关闭")
     }
 
     private var completedStatusBarText: String {
@@ -899,7 +866,7 @@ struct GuardDashboardView: View {
         if input.completedAutoStopped || (input.synced && input.isSyncFreshForCurrentDay && input.allClaimed) {
             return .green
         }
-        if input.claimableCount > 0 { return .orange }
+        if input.claimableCount > 0 && (!model.guarding || !model.suppressSecondaryClaimButton) { return .orange }
         if model.guarding && input.running { return .teal }
         return .secondary
     }
@@ -916,7 +883,9 @@ struct GuardDashboardView: View {
             }
             return "当前场次奖励已全部领完"
         }
-        if stats.claimableCount > 0 { return "有 \(stats.claimableCount) 个奖励可领取" }
+        if stats.claimableCount > 0 && (!model.guarding || model.needsManualClaimAttention) {
+            return "有 \(stats.claimableCount) 个奖励可领取"
+        }
         if model.guarding && model.uiNetworkOffline { return "网络已断开，等待恢复…" }
         if model.uiIsWaitingForLive { return "等待直播间开播…" }
         if stats.allCompleted { return "观看时长已全部达标" }
@@ -1007,6 +976,8 @@ struct GuardDashboardView: View {
         let tasks = model.displayedTasks
         let focused = model.currentFocusedGroup
         let selectedAccountHasClaimableRewards = (model.selectedAccountSync?.claimableCount ?? 0) > 0
+        let highlightManualClaimButton = selectedAccountHasClaimableRewards
+            && (!model.guarding || !model.autoClaim || model.hasAutoClaimFailureAttention)
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 10) {
@@ -1031,10 +1002,10 @@ struct GuardDashboardView: View {
                         .dashboardActionButton()
                         .controlSize(.small)
                         .disabled(model.roomID == nil)
-                    Button(selectedAccountHasClaimableRewards ? "前往领取" : "活动页", action: model.openActivity)
+                    Button(highlightManualClaimButton ? "前往领取" : "活动页", action: model.openActivity)
                         .dashboardActionButton(
-                            prominent: selectedAccountHasClaimableRewards,
-                            tint: selectedAccountHasClaimableRewards ? .orange : nil
+                            prominent: highlightManualClaimButton,
+                            tint: highlightManualClaimButton ? .orange : nil
                         )
                         .controlSize(.small)
                         .disabled(model.activityURL == nil)
@@ -1059,6 +1030,8 @@ struct GuardDashboardView: View {
                         .disabled(model.guarding)
                         .help("停止挂宝后可修改活动或任务 ID")
                         Divider()
+                        Toggle("自动领奖", isOn: $model.autoClaim)
+                            .help("关闭后仅累计观看时长，奖励需手动点击领取")
                         Toggle("系统通知（总开关）", isOn: Binding(
                             get: { model.notificationPrefs.enabled },
                             set: { model.setLocalNotificationsEnabled($0) }
@@ -1136,6 +1109,7 @@ struct GuardDashboardView: View {
                         LootRewardTile(
                             node: node,
                             isClaiming: model.isSelectedAccountClaiming,
+                            autoClaimHandling: model.suppressSecondaryClaimButton,
                             onClaim: { model.claimSingleReward(node) }
                         )
                     }
@@ -1207,6 +1181,7 @@ struct GuardDashboardView: View {
 
 private struct WatchProgressRing: View {
     let stats: OverallWatchProgress
+    let highlightClaimable: Bool
 
     private var ratio: Double {
         if stats.allClaimed || stats.allCompleted { return 1.0 }
@@ -1216,7 +1191,7 @@ private struct WatchProgressRing: View {
 
     private var ringTint: Color {
         if stats.allClaimed || stats.allCompleted { return .green }
-        if stats.claimableCount > 0 { return .orange }
+        if highlightClaimable && stats.claimableCount > 0 { return .orange }
         return .cyan
     }
 
@@ -1224,7 +1199,7 @@ private struct WatchProgressRing: View {
         if stats.allClaimed || stats.allCompleted {
             return AngularGradient(colors: [.green, .mint, .green], center: .center)
         }
-        if stats.claimableCount > 0 {
+        if highlightClaimable && stats.claimableCount > 0 {
             return AngularGradient(colors: [.orange, .yellow, .orange], center: .center)
         }
         return AngularGradient(colors: [.cyan, .blue, .indigo, .cyan], center: .center)
@@ -1269,45 +1244,6 @@ private struct WatchProgressRing: View {
         .accessibilityLabel(stats.hasConfirmedProgress
             ? "挂宝累计进度 \(ActivityParser.formatMinutes(stats.current)) / \(ActivityParser.formatMinutes(stats.target)) 分钟"
             : "挂宝进度待同步")
-    }
-}
-
-private struct StrategyTogglePill: View {
-    let title: String
-    @Binding var isOn: Bool
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        Button {
-            isOn.toggle()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-                Text(title)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(isOn ? Color.primary : Color.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .background(
-                isOn
-                    ? Color.accentColor.opacity(scheme == .dark ? 0.18 : 0.14)
-                    : (scheme == .dark ? Color.white.opacity(0.05) : Color(red: 0.953, green: 0.962, blue: 0.978)),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isOn
-                            ? Color.accentColor.opacity(0.45)
-                            : (scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.065)),
-                        lineWidth: isOn ? 1 : 0.75
-                    )
-            }
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -1590,27 +1526,32 @@ private struct AccountsPickerPopover: View {
 private struct LootRewardTile: View {
     let node: ActivityTaskNode
     let isClaiming: Bool
+    let autoClaimHandling: Bool
     let onClaim: () -> Void
     @Environment(\.colorScheme) private var scheme
 
+    private var showsManualClaimHighlight: Bool {
+        node.isClaimable && !autoClaimHandling
+    }
+
     private var isInProgress: Bool {
-        !node.isReceived && !node.isClaimable && (node.current ?? 0) > 0
+        !node.isReceived && !showsManualClaimHighlight && (node.current ?? 0) > 0
     }
 
     private var accentColor: Color {
         if node.isReceived { return .green }
-        if node.isClaimable { return .orange }
+        if showsManualClaimHighlight { return .orange }
         return .cyan
     }
 
     private var progressRatio: Double {
-        if node.isReceived { return 1.0 }
+        if node.isReceived || node.isClaimable { return 1.0 }
         guard let current = node.current, let target = node.target, target > 0 else { return 0 }
         return min(max(current / target, 0), 1.0)
     }
 
     private var tileBackground: Color {
-        if node.isClaimable {
+        if showsManualClaimHighlight {
             return Color.orange.opacity(scheme == .dark ? 0.16 : 0.10)
         }
         if isInProgress {
@@ -1623,7 +1564,7 @@ private struct LootRewardTile: View {
     }
 
     private var tileBorder: Color {
-        if node.isClaimable { return Color.orange.opacity(0.45) }
+        if showsManualClaimHighlight { return Color.orange.opacity(0.45) }
         if isInProgress { return Color.accentColor.opacity(0.32) }
         if node.isReceived {
             return scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.075)
@@ -1671,7 +1612,7 @@ private struct LootRewardTile: View {
         .background(tileBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(tileBorder, lineWidth: (node.isClaimable || isInProgress) ? 1 : 0.75)
+                .strokeBorder(tileBorder, lineWidth: (showsManualClaimHighlight || isInProgress) ? 1 : 0.75)
         }
     }
 
@@ -1679,7 +1620,7 @@ private struct LootRewardTile: View {
         if node.isReceived {
             return AnyShapeStyle(Color.green.opacity(0.48))
         }
-        if node.isClaimable {
+        if showsManualClaimHighlight {
             return AnyShapeStyle(Color.orange)
         }
         return AnyShapeStyle(
@@ -1695,10 +1636,11 @@ private struct LootRewardTile: View {
             return "已领取"
         }
         if node.isClaimable {
+            let statusWord = autoClaimHandling ? "自动领奖中" : "可领取"
             if let target = node.target, target > 0 {
-                return "\(ActivityParser.formatMinutes(target)) 分钟 · 可领取"
+                return "\(ActivityParser.formatMinutes(target)) 分钟 · \(statusWord)"
             }
-            return "可领取"
+            return statusWord
         }
         if let current = node.current, let target = node.target, target > 0 {
             if current >= target {
@@ -1761,10 +1703,19 @@ private struct LootRewardTile: View {
                 .background(Color.green.opacity(0.14), in: Capsule())
                 .foregroundStyle(.green)
         } else if node.isClaimable {
-            Button(isClaiming ? "领取中" : "领取", action: onClaim)
-                .dashboardActionButton(prominent: true, tint: .orange)
-                .controlSize(.small)
-                .disabled(isClaiming)
+            if autoClaimHandling {
+                Text(isClaiming ? "自动领奖中" : "待自动领奖")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+            } else {
+                Button(isClaiming ? "领取中" : "领取", action: onClaim)
+                    .dashboardActionButton(prominent: true, tint: .orange)
+                    .controlSize(.small)
+                    .disabled(isClaiming)
+            }
         } else if node.current != nil, let remaining = node.remainingMinutes {
             if remaining <= 0 {
                 Text("待开放")
@@ -1787,6 +1738,8 @@ private struct HeroRunningEyebrowView: View {
     let telemetry: GuardTelemetryModel
     let isGuarding: Bool
     let networkOffline: Bool
+    let isAutoClaiming: Bool
+    let highlightClaimable: Bool
     let stats: OverallWatchProgress
 
     var body: some View {
@@ -1810,7 +1763,9 @@ private struct HeroRunningEyebrowView: View {
                 Circle()
                     .fill(Color.green)
                     .frame(width: 7, height: 7)
-                if telemetry.totalAccepted > 0 {
+                if isAutoClaiming {
+                    Text("后台挂宝运行中 · 正在自动领奖…")
+                } else if telemetry.totalAccepted > 0 {
                     Text("后台挂宝运行中 · \(telemetry.networkBadgeText)")
                 } else {
                     Text("后台挂宝运行中")
@@ -1822,7 +1777,7 @@ private struct HeroRunningEyebrowView: View {
             Text("当前场次已完成")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.green)
-        } else if stats.claimableCount > 0 {
+        } else if highlightClaimable && stats.claimableCount > 0 {
             Text("有奖励待领取")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.orange)
@@ -2122,17 +2077,36 @@ private struct LiveTelemetryCardContent: View {
     }
 }
 
-/// Strategy toggles shared by the idle config card and the live telemetry card.
+/// Auto-start toggle shared by the idle config card and the live telemetry card.
 private struct StrategyControlsView: View {
     @Bindable var model: Workspace
 
     var body: some View {
-        HStack(spacing: 8) {
-            StrategyTogglePill(title: "自动领奖", isOn: $model.autoClaim)
-                .help("每档奖励观看时长达标后立即自动领取")
-            StrategyTogglePill(title: "领完自动停止", isOn: $model.autoStopWhenCompleted)
-                .help("当前场次奖励全部领完后自动停止该账号挂宝")
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Image(systemName: model.autoStartOnLive ? "bolt.badge.clock.fill" : "bolt.badge.clock")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(model.autoStartOnLive ? Color.accentColor : Color.secondary)
+                    Text("开播自动开始")
+                        .font(.callout.weight(.medium))
+                }
+                Text(model.autoStartStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Toggle("开播自动开始", isOn: $model.autoStartOnLive)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .insetWell(cornerRadius: 12)
+        .help("开启后，直播间开播且当前场次尚未领完时将自动开始挂宝（空闲守候不阻止 Mac 休眠）")
     }
 }
 

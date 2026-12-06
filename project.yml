@@ -23,5 +23,5 @@ targets:
         SWIFT_VERSION: "6.0"
         ARCHS: arm64
         CODE_SIGN_IDENTITY: "-"
-        MARKETING_VERSION: "1.2.0"
-        CURRENT_PROJECT_VERSION: 9
+        MARKETING_VERSION: "1.2.1"
+        CURRENT_PROJECT_VERSION: 10

@@ -313,6 +313,7 @@ final class Workspace {
         didSet {
             guard !isInitializing else { return }
             prefs.set(autoClaim, forKey: "autoClaim")
+            autoClaimAttentionAccountIDs.removeAll()
             if let watcher = multiWatcher {
                 let enabled = autoClaim
                 Task { await watcher.setAutoClaim(enabled) }
@@ -330,12 +331,19 @@ final class Workspace {
             }
         }
     }
-    var autoStopWhenCompleted = true { didSet { if !isInitializing { prefs.set(autoStopWhenCompleted, forKey: "autoStopWhenCompleted") } } }
-    var autoStartNextStage = false {
+    let autoStopWhenCompleted = true
+    var autoStartOnLive = false {
         didSet {
             guard !isInitializing else { return }
-            prefs.set(autoStartNextStage, forKey: "autoStartNextStage")
-            scheduleNextStageAutoStart()
+            prefs.set(autoStartOnLive, forKey: "autoStartOnLive")
+            prefs.set(autoStartOnLive, forKey: "autoStartNextStage")
+            if autoStartOnLive {
+                manuallyPausedAutoStartKey = nil
+                reconcileAutoStartMonitor(forceReschedule: true)
+            } else {
+                manuallyPausedAutoStartKey = nil
+                cancelAutoStartMonitor()
+            }
         }
     }
 
@@ -353,6 +361,7 @@ final class Workspace {
     var selectedRewardStage: String? = nil
     private var manualStageSelection: (scope: String, label: String)?
     var oneShotClaiming = false
+    private(set) var autoClaimAttentionAccountIDs: Set<Int64> = []
     private var accountsClaimingSingle: Set<Int64> = []
     private var accountsBeingRemoved: Set<Int64> = []
     var helpSheetPresented = false
@@ -400,20 +409,17 @@ final class Workspace {
     private var sleepActivity: NSObjectProtocol?
     private var consecutiveCompletedPollsByAccount: [Int64: Int] = [:]
     private var sessionSuppressAutoStop = false
-    private struct ArmedNextStage: Equatable {
-        let scopeKey: String
-        let label: String
-        let startTimestamp: TimeInterval
-
-        var targetDate: Date { Date(timeIntervalSince1970: startTimestamp + 5.0) }
-        var key: String { "\(scopeKey)|\(label)|\(Int(startTimestamp))" }
+    private enum AutoStartMonitorMode: Equatable {
+        case pollingForLive(scopeKey: String)
+        case waitingForBoundary(key: String, targetDate: Date, stageLabel: String?)
     }
 
     private var snapshotPollTask: Task<Void, Never>?
     private var backgroundMemoryTrimTask: Task<Void, Never>?
-    private var nextStageAutoStartTask: Task<Void, Never>?
-    private var armedNextStage: ArmedNextStage?
-    private var executingArmedNextStageKey: String?
+    private var autoStartMonitorTask: Task<Void, Never>?
+    private var autoStartMonitorMode: AutoStartMonitorMode?
+    private var autoStartMonitorToken: UInt64 = 0
+    private var manuallyPausedAutoStartKey: String?
     private var cookieHealthRefreshToken: UInt64 = 0
     @ObservationIgnored private var cookieHealthTransientFailedIDs: Set<Int64> = []
     private var refreshTask: Task<Void, Never>?
@@ -469,12 +475,11 @@ final class Workspace {
         } else {
             autoClaim = true
         }
-        if prefs.object(forKey: "autoStopWhenCompleted") != nil {
-            autoStopWhenCompleted = prefs.bool(forKey: "autoStopWhenCompleted")
+        if prefs.object(forKey: "autoStartOnLive") != nil {
+            autoStartOnLive = prefs.bool(forKey: "autoStartOnLive")
         } else {
-            autoStopWhenCompleted = true
+            autoStartOnLive = prefs.bool(forKey: "autoStartNextStage")
         }
-        autoStartNextStage = prefs.bool(forKey: "autoStartNextStage")
         if let data = prefs.data(forKey: "recentRooms"),
            let rooms = try? JSONDecoder().decode([RecentRoom].self, from: data) {
             recentRooms = rooms
@@ -603,8 +608,69 @@ final class Workspace {
         GuardActionResolver.nextUpcomingStage(from: rewardStageGroups)
     }
 
-    var isNextStageAutoStartArmed: Bool {
-        autoStartNextStage && !guarding && (nextUpcomingStage != nil || armedNextStage?.scopeKey == currentRoomScopeKey)
+    var isManuallyPausedForAutoStart: Bool {
+        guard let pausedKey = manuallyPausedAutoStartKey else { return false }
+        return pausedKey == currentAutoStartPauseKey
+    }
+
+    var autoStartStatusText: String {
+        guard autoStartOnLive else {
+            return "直播间开播且当前场次未领完时自动开始挂宝"
+        }
+        if guarding {
+            return "已开启 · 下一场开播后也会自动开始"
+        }
+        if isNetworkOffline {
+            return "已开启 · 等待网络恢复"
+        }
+        if accounts.isEmpty {
+            return "已开启 · 登录账号后生效"
+        }
+        let participating = participatingAccounts
+        if !participating.isEmpty && participating.allSatisfy({ accountsNeedingLogin.contains($0.id) }) {
+            return "已开启 · 账号重新登录后生效"
+        }
+        if isManuallyPausedForAutoStart {
+            if let next = nextUpcomingStage {
+                return "本场已手动暂停 · \(next.label)（\(next.formattedStartTime)）起恢复自动"
+            }
+            return "本场已手动暂停 · 下一场自动恢复"
+        }
+        if multiAccountSummary.allParticipatingClaimed {
+            if let next = nextUpcomingStage {
+                return "本场已领完 · \(next.label)（\(next.formattedStartTime)）后开播自动开始"
+            }
+            return "本场已领完 · 等待新场次开放"
+        }
+        return "后台守候中 · 每分钟检测开播（不阻止休眠）"
+    }
+
+    var isAutoClaimingInBackground: Bool {
+        guarding && autoClaim && isClaiming
+    }
+
+    var hasAutoClaimFailureAttention: Bool {
+        let scope = currentRoomScopeKey
+        return batchClaimAccounts.contains { acc in
+            guard let sync = accountSync[acc.id],
+                  sync.roomScopeKey.isEmpty || sync.roomScopeKey == scope,
+                  sync.claimableCount > 0 else { return false }
+            if autoClaimAttentionAccountIDs.contains(acc.id) { return true }
+            if let health = cookieHealthByID[acc.id], !health.hasCSRF { return true }
+            return false
+        }
+    }
+
+    /// True when claimable rewards require user action (idle, auto-claim off, or auto-claim failed with leftover rewards).
+    var needsManualClaimAttention: Bool {
+        guard claimableCount > 0 else { return false }
+        if !guarding { return true }
+        return !autoClaim || hasAutoClaimFailureAttention
+    }
+
+    /// True when background auto-claim is actively handling rewards during guarding so the hero CTA stays steady.
+    var suppressSecondaryClaimButton: Bool {
+        guarding && autoClaim && !hasAutoClaimFailureAttention
     }
 
     var heroActionState: GuardActionPresentation {
@@ -631,7 +697,8 @@ final class Workspace {
             isClaiming: isClaiming,
             autoStopWhenCompleted: autoStopWhenCompleted,
             allParticipatingNeedLogin: allParticipatingNeedLogin,
-            roomIsOffline: roomIsOffline
+            roomIsOffline: roomIsOffline,
+            suppressSecondaryClaimButton: suppressSecondaryClaimButton
         ))
     }
 
@@ -776,7 +843,8 @@ final class Workspace {
             guarding: guarding,
             selected: selectedAccountProgressInput,
             isWaitingForLive: telemetry.isWaitingForLive,
-            networkOffline: telemetry.networkOffline || isNetworkOffline
+            networkOffline: telemetry.networkOffline || isNetworkOffline,
+            suppressClaimableHighlight: suppressSecondaryClaimButton
         )
     }
 
@@ -784,7 +852,11 @@ final class Workspace {
         guard let acc = accounts.first(where: { $0.id == uid }) else { return "" }
         let isParticipating = participatingAccounts.contains { $0.id == uid }
         let input = progressInput(for: acc, participating: isParticipating)
-        return MultiAccountProgressSummary.quickSummary(for: input, guarding: guarding)
+        return MultiAccountProgressSummary.quickSummary(
+            for: input,
+            guarding: guarding,
+            suppressClaimableHighlight: suppressSecondaryClaimButton
+        )
     }
 
     var currentRoomLastSessionSummary: LastSessionSummary? {
@@ -1175,7 +1247,9 @@ final class Workspace {
             taskInput = ""
             manualStageSelection = nil
         }
-        cancelNextStageAutoStart()
+        manuallyPausedAutoStartKey = nil
+        autoClaimAttentionAccountIDs.removeAll()
+        cancelAutoStartMonitor()
         rediscover()
     }
 
@@ -1255,6 +1329,7 @@ final class Workspace {
             cookieHealthByID[uid] = nil
             accountsNeedingLogin.remove(uid)
             cookieHealthTransientFailedIDs.remove(uid)
+            autoClaimAttentionAccountIDs.remove(uid)
             accountSync[uid] = nil
             completedInSessionAccountIDs.remove(uid)
             consecutiveCompletedPollsByAccount.removeValue(forKey: uid)
@@ -1263,7 +1338,7 @@ final class Workspace {
             setSync(false, for: uid)
             if selectedID == uid { selectedID = accounts.first?.id }
             saveAccounts()
-            scheduleNextStageAutoStart()
+            reconcileAutoStartMonitor()
         }
     }
 
@@ -1447,7 +1522,7 @@ final class Workspace {
             }
             self.log("账号", "已停止该账号当前挂宝", accountID: uid, accountName: name)
             if !remainingActive {
-                self.stopGuard()
+                self.stopGuard(userInitiated: true)
                 return
             }
             let snap = await coordinator.snapshot(includeWorkers: false)
@@ -1504,7 +1579,7 @@ final class Workspace {
 
     func toggleGuard() {
         if guarding {
-            stopGuard()
+            stopGuard(userInitiated: true)
         } else {
             startGuard()
         }
@@ -1576,7 +1651,9 @@ final class Workspace {
         let initialOffline = isNetworkOffline
 
         cancelIdleRefresh()
-        cancelNextStageAutoStart()
+        cancelAutoStartMonitor()
+        manuallyPausedAutoStartKey = nil
+        autoClaimAttentionAccountIDs.removeAll()
         activeGuardRoomID = targetRoomID
         activeGuardActivityURL = customActivityURL
         activeGuardManualTaskIDs = manualIDs
@@ -1646,7 +1723,7 @@ final class Workspace {
                 self.telemetry.reset()
                 self.endPreventSleep()
                 self.message = "所选账号的登录凭据不可用，请重新登录"
-                self.scheduleNextStageAutoStart()
+                self.reconcileAutoStartMonitor()
                 return
             }
 
@@ -1755,6 +1832,9 @@ final class Workspace {
                     if updated != existing {
                         self.accountSync[accSnap.accountID] = updated
                     }
+                    if updated.claimableCount == 0 {
+                        self.autoClaimAttentionAccountIDs.remove(accSnap.accountID)
+                    }
                     if accSnap.loginExpired {
                         self.accountsNeedingLogin.insert(accSnap.accountID)
                         self.statusByID[accSnap.accountID] = "登录已过期"
@@ -1779,7 +1859,7 @@ final class Workspace {
                     self.activeGuardAccountIDs.removeAll()
                     self.telemetry.reset()
                     self.endPreventSleep()
-                    self.scheduleNextStageAutoStart()
+                    self.reconcileAutoStartMonitor()
                     break
                 }
                 if self.autoStopWhenCompleted && !self.sessionSuppressAutoStop && self.guarding && !liveSnapAccounts.isEmpty {
@@ -1951,9 +2031,16 @@ final class Workspace {
         )
     }
 
-    func stopGuard(preserveCapturedSummary: Bool = false, scheduleNextStage: Bool = true) {
+    func stopGuard(
+        preserveCapturedSummary: Bool = false,
+        userInitiated: Bool = false,
+        reconcileAutoStart: Bool = true
+    ) {
         if !preserveCapturedSummary {
             captureLastSessionSummary(completedAllRewards: false)
+        }
+        if userInitiated && guarding {
+            manuallyPausedAutoStartKey = currentAutoStartPauseKey
         }
         guardSessionToken &+= 1
         startGuardTask?.cancel()
@@ -1965,6 +2052,7 @@ final class Workspace {
         consecutiveCompletedPollsByAccount.removeAll()
         guardSnapshotsByID.removeAll()
         activeGuardAccountIDs.removeAll()
+        autoClaimAttentionAccountIDs.removeAll()
         sessionSuppressAutoStop = false
         endPreventSleep()
         let coordinator = multiWatcher
@@ -1993,8 +2081,8 @@ final class Workspace {
                 log("挂宝", "挂宝已停止")
             }
         }
-        if scheduleNextStage {
-            scheduleNextStageAutoStart()
+        if reconcileAutoStart {
+            reconcileAutoStartMonitor()
         }
     }
 
@@ -2031,15 +2119,15 @@ final class Workspace {
         backgroundMemoryTrimTask?.cancel()
         backgroundMemoryTrimTask = nil
         cancelIdleRefresh()
-        cancelNextStageAutoStart()
+        cancelAutoStartMonitor()
         networkMonitor.stop()
         wakeObserver.stop()
-        stopGuard(scheduleNextStage: false)
+        stopGuard(reconcileAutoStart: false)
         endPreventSleep()
         stopPlayback()
     }
 
-    // MARK: - Network, Wake & Next-Stage Scheduler
+    // MARK: - Network, Wake & Auto-Start On Live Monitor
 
     private func handleNetworkStatusChanged(isConnected: Bool) {
         let offline = !isConnected
@@ -2048,6 +2136,7 @@ final class Workspace {
         }
         if offline {
             cancelIdleRefreshRetry()
+            cancelAutoStartMonitor()
             log("挂宝", "检测到网络连接已断开，等待网络恢复", level: "warning")
             if guarding {
                 telemetry.networkOffline = true
@@ -2066,11 +2155,9 @@ final class Workspace {
                 if let watcher = multiWatcher {
                     Task { await watcher.setNetworkAvailable(true) }
                 }
-            } else if hasDueArmedNextStage {
-                scheduleNextStageAutoStart(forceReschedule: true)
             } else {
                 refresh()
-                scheduleNextStageAutoStart(forceReschedule: true)
+                reconcileAutoStartMonitor(forceReschedule: true)
             }
         }
     }
@@ -2090,151 +2177,290 @@ final class Workspace {
             if let watcher = multiWatcher {
                 Task { await watcher.handleSystemWake() }
             }
-        } else if hasDueArmedNextStage {
-            scheduleNextStageAutoStart(forceReschedule: true)
         } else {
             refresh()
-            scheduleNextStageAutoStart(forceReschedule: true)
+            reconcileAutoStartMonitor(forceReschedule: true)
         }
     }
 
-    private var hasDueArmedNextStage: Bool {
-        guard autoStartNextStage,
-              !guarding,
-              let armed = armedNextStage,
-              armed.scopeKey == currentRoomScopeKey else {
-            return false
-        }
-        return armed.targetDate <= Date()
+    private var currentAutoStartPauseKey: String {
+        let dayEpoch = Int(ActivityParser.bilibiliDay(containing: Date()).timeIntervalSince1970)
+        let stage = currentFocusedGroup?.groupLabel ?? ""
+        return "\(currentRoomScopeKey)|\(dayEpoch)|\(stage)"
     }
 
-    private func cancelNextStageAutoStart() {
-        nextStageAutoStartTask?.cancel()
-        nextStageAutoStartTask = nil
-        armedNextStage = nil
-        executingArmedNextStageKey = nil
+    private func nextAutoStartBoundary(now: Date = Date()) -> (date: Date, label: String?)? {
+        if let upcoming = nextUpcomingStage {
+            return (Date(timeIntervalSince1970: upcoming.startTimestamp + 5.0), upcoming.label)
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = ActivityParser.bilibiliTimeZone
+        if let nextDay = calendar.dateInterval(of: .day, for: now)?.end {
+            return (nextDay.addingTimeInterval(5.0), nil)
+        }
+        return nil
     }
 
-    func scheduleNextStageAutoStart(forceReschedule: Bool = false) {
-        guard autoStartNextStage, !guarding, !accounts.isEmpty else {
-            cancelNextStageAutoStart()
-            return
+    private var hasConfirmedUnfinishedParticipatingAccount: Bool {
+        participatingAccountInputs.contains { input in
+            !input.loginExpired
+                && !input.needsLogin
+                && input.synced
+                && input.isSyncFreshForCurrentDay
+                && !input.allClaimed
         }
-        if let executingKey = executingArmedNextStageKey, nextStageAutoStartTask != nil {
-            if armedNextStage?.key == executingKey {
+    }
+
+    private func cancelAutoStartMonitor() {
+        autoStartMonitorToken &+= 1
+        autoStartMonitorTask?.cancel()
+        autoStartMonitorTask = nil
+        autoStartMonitorMode = nil
+    }
+
+    func reconcileAutoStartMonitor(forceReschedule: Bool = false) {
+        let participating = participatingAccounts
+        let hasEligible = participating.contains { !accountsNeedingLogin.contains($0.id) }
+        let roomLive: Bool? = {
+            guard let info = roomInfo, info.roomID > 0 else { return nil }
+            return info.isLive
+        }()
+        let boundary = nextAutoStartBoundary()
+        let action = AutoStartMonitorPlanner.decide(AutoStartMonitorInput(
+            enabled: autoStartOnLive,
+            guarding: guarding,
+            claiming: isClaiming,
+            networkOffline: isNetworkOffline,
+            hasRoom: roomID != nil,
+            hasEligibleAccounts: hasEligible,
+            roomIsLive: roomLive,
+            hasConfirmedUnfinished: hasConfirmedUnfinishedParticipatingAccount,
+            allParticipatingClaimed: multiAccountSummary.allParticipatingClaimed,
+            manuallyPausedCurrentStage: isManuallyPausedForAutoStart,
+            nextBoundaryDate: boundary?.date,
+            nextStageLabel: boundary?.label
+        ))
+
+        switch action {
+        case .idle:
+            cancelAutoStartMonitor()
+
+        case .startNow:
+            cancelAutoStartMonitor()
+            let stageSuffix = currentFocusedGroup.flatMap { $0.groupLabel.isEmpty ? nil : "（\($0.groupLabel)）" } ?? ""
+            let text = "检测到直播间已开播且当前场次未领完\(stageSuffix)，已自动开始挂宝"
+            log("挂宝", text)
+            notify(text, kind: .liveStart)
+            startGuard()
+
+        case .pollForLive(let interval):
+            guard let targetRoomID = roomID else {
+                cancelAutoStartMonitor()
                 return
             }
-        }
-
-        if let armed = armedNextStage,
-           armed.scopeKey == currentRoomScopeKey,
-           armed.targetDate <= Date() {
-            if isNetworkOffline || roomID == nil {
-                nextStageAutoStartTask?.cancel()
-                nextStageAutoStartTask = nil
+            let scopeKey = currentRoomScopeKey
+            let mode = AutoStartMonitorMode.pollingForLive(scopeKey: scopeKey)
+            if !forceReschedule && autoStartMonitorMode == mode && autoStartMonitorTask != nil {
                 return
             }
-            nextStageAutoStartTask?.cancel()
-            nextStageAutoStartTask = Task { [weak self] in
-                await self?.triggerArmedNextStage(armed)
+            autoStartMonitorToken &+= 1
+            let token = autoStartMonitorToken
+            autoStartMonitorTask?.cancel()
+            autoStartMonitorMode = mode
+            let checkImmediately = roomInfo == nil
+            autoStartMonitorTask = Task { [weak self] in
+                await self?.runLightweightLivePollLoop(
+                    token: token,
+                    roomID: targetRoomID,
+                    expectedScopeKey: scopeKey,
+                    interval: interval,
+                    checkImmediately: checkImmediately
+                )
             }
-            return
+
+        case let .waitForNextBoundary(targetDate, stageLabel):
+            let scopeKey = currentRoomScopeKey
+            let key = "\(scopeKey)|\(stageLabel ?? "day")|\(Int(targetDate.timeIntervalSince1970))"
+            let mode = AutoStartMonitorMode.waitingForBoundary(key: key, targetDate: targetDate, stageLabel: stageLabel)
+            if !forceReschedule && autoStartMonitorMode == mode && autoStartMonitorTask != nil {
+                return
+            }
+            autoStartMonitorToken &+= 1
+            let token = autoStartMonitorToken
+            autoStartMonitorTask?.cancel()
+            autoStartMonitorMode = mode
+            autoStartMonitorTask = Task { [weak self] in
+                await self?.runBoundaryWaitLoop(
+                    token: token,
+                    expectedScopeKey: scopeKey,
+                    targetDate: targetDate,
+                    stageLabel: stageLabel
+                )
+            }
+        }
+    }
+
+    private func runLightweightLivePollLoop(
+        token: UInt64,
+        roomID targetRoomID: String,
+        expectedScopeKey: String,
+        interval: TimeInterval,
+        checkImmediately: Bool
+    ) async {
+        let client = LiveBilibiliClient(cookieHeader: "")
+        defer {
+            Task { await client.close() }
+            if autoStartMonitorToken == token {
+                autoStartMonitorTask = nil
+                autoStartMonitorMode = nil
+            }
         }
 
-        guard let upcoming = nextUpcomingStage else {
-            cancelNextStageAutoStart()
-            return
-        }
-        let stage = ArmedNextStage(
-            scopeKey: currentRoomScopeKey,
-            label: upcoming.label,
-            startTimestamp: upcoming.startTimestamp
-        )
-        if !forceReschedule, armedNextStage == stage, nextStageAutoStartTask != nil {
-            return
-        }
-        nextStageAutoStartTask?.cancel()
-        executingArmedNextStageKey = nil
-        armedNextStage = stage
-
-        let targetDate = stage.targetDate
-        nextStageAutoStartTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let remaining = targetDate.timeIntervalSinceNow
-                if remaining <= 0 { break }
-                // Sleep in coarse chunks (up to 30m) far from target to minimize idle wakeups;
-                // SystemWakeObserver reschedules immediately after sleep/wake.
-                let chunk: TimeInterval = remaining > 600
-                    ? min(remaining - 60, 1800)
-                    : remaining
+        var skipInitialSleep = checkImmediately
+        while !Task.isCancelled && autoStartMonitorToken == token {
+            if !skipInitialSleep {
                 do {
-                    try await Task.sleep(for: .seconds(chunk))
+                    try await Task.sleep(for: .seconds(interval))
                 } catch {
                     return
                 }
             }
-            await self?.triggerArmedNextStage(stage)
+            skipInitialSleep = false
+
+            guard !Task.isCancelled,
+                  autoStartMonitorToken == token,
+                  autoStartOnLive,
+                  !guarding,
+                  !isNetworkOffline,
+                  currentRoomScopeKey == expectedScopeKey else {
+                return
+            }
+
+            do {
+                let info = try await client.getRoomInfo(roomID: targetRoomID)
+                guard !Task.isCancelled,
+                      autoStartMonitorToken == token,
+                      autoStartOnLive,
+                      !guarding,
+                      !isNetworkOffline,
+                      currentRoomScopeKey == expectedScopeKey else {
+                    return
+                }
+                if info.roomID > 0 {
+                    let wasLive = roomInfo?.isLive == true
+                    if roomInfo != info {
+                        roomInfo = info
+                        recordRecentRoom(info)
+                    }
+                    if wasLive && !info.isLive {
+                        manuallyPausedAutoStartKey = nil
+                    }
+                    if info.isLive {
+                        if refreshing, let inFlight = refreshTask {
+                            await inFlight.value
+                        }
+                        guard !Task.isCancelled,
+                              autoStartMonitorToken == token,
+                              autoStartOnLive,
+                              !guarding,
+                              !isNetworkOffline,
+                              currentRoomScopeKey == expectedScopeKey else {
+                            return
+                        }
+                        let needsProgressCheck = !hasConfirmedUnfinishedParticipatingAccount
+                            || participatingAccounts.contains { acc in
+                                guard !accountsNeedingLogin.contains(acc.id) else { return false }
+                                guard let sync = accountSync[acc.id],
+                                      sync.roomScopeKey == expectedScopeKey,
+                                      let lastSync = sync.lastSync,
+                                      isSyncFreshForCurrentDay(sync) else {
+                                    return true
+                                }
+                                return Date().timeIntervalSince(lastSync) > 30
+                            }
+                        if needsProgressCheck {
+                            refresh()
+                            if let pending = refreshTask {
+                                await pending.value
+                            }
+                            if Task.isCancelled || guarding || !autoStartOnLive || autoStartMonitorToken != token {
+                                return
+                            }
+                            continue
+                        }
+                        reconcileAutoStartMonitor()
+                        if Task.isCancelled || guarding || !autoStartOnLive || autoStartMonitorToken != token {
+                            return
+                        }
+                    }
+                }
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+            }
         }
     }
 
-    private func triggerArmedNextStage(_ stage: ArmedNextStage) async {
-        guard !Task.isCancelled,
-              autoStartNextStage,
-              !guarding,
-              armedNextStage == stage,
-              stage.scopeKey == currentRoomScopeKey else {
-            return
-        }
-        if roomID == nil || isNetworkOffline {
-            nextStageAutoStartTask = nil
-            executingArmedNextStageKey = nil
-            if isNetworkOffline {
-                log("挂宝", "下一场 \(stage.label) 已到开放时间，当前网络已断开，恢复后将自动开始挂宝", level: "warning")
-            }
-            return
-        }
-
-        executingArmedNextStageKey = stage.key
+    private func runBoundaryWaitLoop(
+        token: UInt64,
+        expectedScopeKey: String,
+        targetDate: Date,
+        stageLabel: String?
+    ) async {
         defer {
-            if executingArmedNextStageKey == stage.key {
-                executingArmedNextStageKey = nil
-                nextStageAutoStartTask = nil
+            if autoStartMonitorToken == token {
+                autoStartMonitorTask = nil
+                autoStartMonitorMode = nil
             }
         }
 
-        log("挂宝", "下一场 \(stage.label) 已到开放时间，正在刷新进度并检查是否自动开始")
-        while refreshing, let existingRefresh = refreshTask {
+        while !Task.isCancelled && autoStartMonitorToken == token {
+            let remaining = targetDate.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            // Sleep in coarse chunks (up to 30m) far from target to minimize idle wakeups;
+            // SystemWakeObserver reschedules immediately after sleep/wake.
+            let chunk: TimeInterval = remaining > 600
+                ? min(remaining - 60, 1800)
+                : remaining
+            do {
+                try await Task.sleep(for: .seconds(chunk))
+            } catch {
+                return
+            }
+        }
+
+        guard !Task.isCancelled,
+              autoStartMonitorToken == token,
+              autoStartOnLive,
+              !guarding,
+              !isNetworkOffline,
+              currentRoomScopeKey == expectedScopeKey else {
+            return
+        }
+
+        manuallyPausedAutoStartKey = nil
+        if let stageLabel {
+            log("挂宝", "下一场 \(stageLabel) 已到开放时间，正在检查直播间与奖励进度")
+        } else {
+            log("挂宝", "已进入新的一天，正在检查直播间与奖励进度")
+        }
+
+        if refreshing, let existingRefresh = refreshTask {
             await existingRefresh.value
         }
-        guard !Task.isCancelled, autoStartNextStage, !guarding else { return }
-        if isNetworkOffline {
-            return
-        }
-        refresh()
-        while refreshing, let pendingRefresh = refreshTask {
-            await pendingRefresh.value
-        }
         guard !Task.isCancelled,
-              autoStartNextStage,
+              autoStartMonitorToken == token,
+              autoStartOnLive,
               !guarding,
-              !isClaiming else {
+              !isNetworkOffline,
+              currentRoomScopeKey == expectedScopeKey else {
             return
         }
-        if isNetworkOffline {
-            return
-        }
-        if armedNextStage == stage {
-            armedNextStage = nil
-        }
-        if multiAccountSummary.unfinishedCount > 0 {
-            let text = "场次 \(stage.label) 已开放，已自动开始挂宝"
-            log("挂宝", text)
-            notify(text, kind: .liveStart)
-            startGuard()
+        autoStartMonitorTask = nil
+        autoStartMonitorMode = nil
+        if refreshing {
+            pendingRefreshAfterCurrent = true
         } else {
-            executingArmedNextStageKey = nil
-            nextStageAutoStartTask = nil
-            scheduleNextStageAutoStart()
+            refresh()
         }
     }
 
@@ -2309,7 +2535,10 @@ final class Workspace {
         let claimPolicy = autoClaimPolicy
 
         Task {
-            defer { oneShotClaiming = false }
+            defer {
+                oneShotClaiming = false
+                reconcileAutoStartMonitor()
+            }
             for acc in targets {
                 do {
                     let cookies = try await CredentialStore.shared.load(acc.id)
@@ -2338,6 +2567,9 @@ final class Workspace {
                         sync.lastSync = snap.lastTaskSync ?? sync.lastSync
                         sync.lastAttemptAt = sync.lastSync ?? Date()
                         accountSync[acc.id] = sync
+                        if sync.claimableCount == 0 {
+                            autoClaimAttentionAccountIDs.remove(acc.id)
+                        }
                     }
                     for ev in await watcher.drainEvents() {
                         log(ev.category, ev.message, level: ev.level, accountID: acc.id, accountName: acc.displayName)
@@ -2374,7 +2606,10 @@ final class Workspace {
         let claimPolicy = autoClaimPolicy
 
         Task {
-            defer { accountsClaimingSingle.remove(uid) }
+            defer {
+                accountsClaimingSingle.remove(uid)
+                reconcileAutoStartMonitor()
+            }
             if let coordinator = multiWatcher, guarding,
                activeGuardAccountIDs.contains(uid) || guardSnapshotsByID[uid] != nil {
                 await coordinator.claimCompletedTasks(accountIDs: [uid])
@@ -2442,7 +2677,10 @@ final class Workspace {
         let claimPolicy = autoClaimPolicy
 
         Task {
-            defer { accountsClaimingSingle.remove(acc.id) }
+            defer {
+                accountsClaimingSingle.remove(acc.id)
+                reconcileAutoStartMonitor()
+            }
             if let coordinator = multiWatcher, guarding {
                 let handled = await coordinator.claimSingleTask(
                     accountID: acc.id,
@@ -2458,6 +2696,9 @@ final class Workspace {
                         sync.lastSync = accSnap.lastTaskSync ?? sync.lastSync
                         sync.lastAttemptAt = sync.lastSync ?? Date()
                         accountSync[acc.id] = sync
+                        if sync.claimableCount == 0 {
+                            autoClaimAttentionAccountIDs.remove(acc.id)
+                        }
                     }
                     return
                 }
@@ -2490,6 +2731,9 @@ final class Workspace {
                     sync.lastSync = snap.lastTaskSync ?? Date()
                     sync.lastAttemptAt = sync.lastSync
                     accountSync[acc.id] = sync
+                    if sync.claimableCount == 0 {
+                        autoClaimAttentionAccountIDs.remove(acc.id)
+                    }
                 }
                 for ev in await watcher.drainEvents() {
                     log(ev.category, ev.message, level: ev.level, accountID: acc.id, accountName: acc.displayName)
@@ -2697,7 +2941,7 @@ final class Workspace {
                     if shouldFollowUp {
                         performRefresh(isAutomaticRetry: false)
                     } else if !Task.isCancelled {
-                        scheduleNextStageAutoStart()
+                        reconcileAutoStartMonitor()
                         if hadTransientError {
                             scheduleIdleRefreshRetry(expectedScopeKey: scopeKey)
                         } else {
@@ -2854,6 +3098,9 @@ final class Workspace {
                     recordLoginIssue(error, for: uid)
                 }
                 accountSync[uid] = sync
+                if sync.claimableCount == 0 {
+                    autoClaimAttentionAccountIDs.remove(uid)
+                }
             })
         }
     }
@@ -2881,7 +3128,9 @@ final class Workspace {
         activityInput = url
         taskInput = tasks.trimmingCharacters(in: .whitespacesAndNewlines)
         saveCurrentRoomProfile()
-        cancelNextStageAutoStart()
+        manuallyPausedAutoStartKey = nil
+        autoClaimAttentionAccountIDs.removeAll()
+        cancelAutoStartMonitor()
         if roomID != nil { rediscover() }
         return true
     }
@@ -3001,6 +3250,18 @@ final class Workspace {
     private func handleDrainedEvents(_ events: [AccountLogEvent], multiAccount: Bool) {
         for item in events {
             let isAccountEvent = item.accountID > 0
+            if isAccountEvent && item.event.category == "领奖" {
+                let msg = item.event.message
+                if item.event.level == "warning"
+                    || item.event.level == "error"
+                    || msg.contains("领取失败")
+                    || msg.contains("暂不可用")
+                    || msg.contains("缺少主播") {
+                    autoClaimAttentionAccountIDs.insert(item.accountID)
+                } else if msg.contains("批量领取完成：") && msg.contains("失败 0 个") {
+                    autoClaimAttentionAccountIDs.remove(item.accountID)
+                }
+            }
             log(
                 item.event.category,
                 item.event.message,

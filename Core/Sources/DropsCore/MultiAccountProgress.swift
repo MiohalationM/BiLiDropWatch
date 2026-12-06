@@ -240,13 +240,14 @@ public struct MultiAccountProgressSummary: Sendable, Equatable {
         guarding: Bool,
         selected: AccountProgressInput?,
         isWaitingForLive: Bool = false,
-        networkOffline: Bool = false
+        networkOffline: Bool = false,
+        suppressClaimableHighlight: Bool = false
     ) -> String? {
         guard guarding else { return nil }
         if networkOffline {
             return "网络断开"
         }
-        if totalClaimableCount > 0 {
+        if !suppressClaimableHighlight && totalClaimableCount > 0 {
             return "可领 \(totalClaimableCount)"
         }
         if isWaitingForLive {
@@ -267,7 +268,11 @@ public struct MultiAccountProgressSummary: Sendable, Equatable {
         return "挂宝中"
     }
 
-    public static func quickSummary(for input: AccountProgressInput, guarding: Bool) -> String {
+    public static func quickSummary(
+        for input: AccountProgressInput,
+        guarding: Bool,
+        suppressClaimableHighlight: Bool = false
+    ) -> String {
         if input.loginExpired || input.needsLogin {
             return "登录已过期"
         }
@@ -277,10 +282,10 @@ public struct MultiAccountProgressSummary: Sendable, Equatable {
         if input.completedAutoStopped {
             return "已自动停止"
         }
-        if input.claimableCount > 0 {
+        if !suppressClaimableHighlight && input.claimableCount > 0 {
             return "\(input.claimableCount) 项可领"
         }
-        if input.claiming {
+        if !suppressClaimableHighlight && input.claiming {
             return "正在领奖…"
         }
         if input.synced && input.isSyncFreshForCurrentDay && input.allClaimed {

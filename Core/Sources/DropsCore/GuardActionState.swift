@@ -14,6 +14,8 @@ public struct GuardActionInput: Sendable, Equatable {
     public let autoStopWhenCompleted: Bool
     public let allParticipatingNeedLogin: Bool
     public let roomIsOffline: Bool
+    /// When true during active guarding, background auto-claim is handling claimable tiers silently so the hero bar stays stable.
+    public let suppressSecondaryClaimButton: Bool
 
     public init(
         accountCount: Int,
@@ -27,7 +29,8 @@ public struct GuardActionInput: Sendable, Equatable {
         isClaiming: Bool,
         autoStopWhenCompleted: Bool,
         allParticipatingNeedLogin: Bool? = nil,
-        roomIsOffline: Bool = false
+        roomIsOffline: Bool = false,
+        suppressSecondaryClaimButton: Bool = false
     ) {
         self.accountCount = accountCount
         self.guarding = guarding
@@ -41,6 +44,7 @@ public struct GuardActionInput: Sendable, Equatable {
         self.autoStopWhenCompleted = autoStopWhenCompleted
         self.allParticipatingNeedLogin = allParticipatingNeedLogin ?? (selectedAccountNeedsLogin && accountCount <= 1)
         self.roomIsOffline = roomIsOffline
+        self.suppressSecondaryClaimButton = suppressSecondaryClaimButton
     }
 }
 
@@ -102,7 +106,7 @@ public enum GuardActionResolver: Sendable {
         }
 
         if input.guarding {
-            let showClaim = input.claimableCount > 0 || input.isClaiming
+            let showClaim = !input.suppressSecondaryClaimButton && (input.claimableCount > 0 || input.isClaiming)
             return GuardActionPresentation(
                 primary: .stopGuard,
                 secondaryClaimCount: showClaim ? input.claimableCount : nil,

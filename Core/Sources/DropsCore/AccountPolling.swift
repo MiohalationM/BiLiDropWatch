@@ -85,6 +85,94 @@ public enum IdleRefreshPlanner: Sendable {
     }
 }
 
+public struct AutoStartMonitorInput: Sendable, Equatable {
+    public let enabled: Bool
+    public let guarding: Bool
+    public let claiming: Bool
+    public let networkOffline: Bool
+    public let hasRoom: Bool
+    public let hasEligibleAccounts: Bool
+    /// `nil` when room status is not yet fetched; `true` when live; `false` when offline.
+    public let roomIsLive: Bool?
+    /// True when at least one eligible account has confirmed fresh progress showing unfinished rewards.
+    public let hasConfirmedUnfinished: Bool
+    /// True when all eligible accounts have confirmed fresh progress and all rewards are claimed.
+    public let allParticipatingClaimed: Bool
+    /// True when the user explicitly clicked Stop during the current stage and has not resumed.
+    public let manuallyPausedCurrentStage: Bool
+    public let nextBoundaryDate: Date?
+    public let nextStageLabel: String?
+
+    public init(
+        enabled: Bool,
+        guarding: Bool,
+        claiming: Bool,
+        networkOffline: Bool,
+        hasRoom: Bool,
+        hasEligibleAccounts: Bool,
+        roomIsLive: Bool?,
+        hasConfirmedUnfinished: Bool,
+        allParticipatingClaimed: Bool,
+        manuallyPausedCurrentStage: Bool,
+        nextBoundaryDate: Date?,
+        nextStageLabel: String? = nil
+    ) {
+        self.enabled = enabled
+        self.guarding = guarding
+        self.claiming = claiming
+        self.networkOffline = networkOffline
+        self.hasRoom = hasRoom
+        self.hasEligibleAccounts = hasEligibleAccounts
+        self.roomIsLive = roomIsLive
+        self.hasConfirmedUnfinished = hasConfirmedUnfinished
+        self.allParticipatingClaimed = allParticipatingClaimed
+        self.manuallyPausedCurrentStage = manuallyPausedCurrentStage
+        self.nextBoundaryDate = nextBoundaryDate
+        self.nextStageLabel = nextStageLabel
+    }
+}
+
+public enum AutoStartMonitorAction: Sendable, Equatable {
+    case idle
+    case startNow
+    case pollForLive(interval: TimeInterval)
+    case waitForNextBoundary(targetDate: Date, stageLabel: String?)
+}
+
+public enum AutoStartMonitorPlanner: Sendable {
+    public static let defaultLivePollInterval: TimeInterval = 60.0
+
+    public static func decide(
+        _ input: AutoStartMonitorInput,
+        livePollInterval: TimeInterval = defaultLivePollInterval
+    ) -> AutoStartMonitorAction {
+        guard input.enabled,
+              !input.guarding,
+              !input.claiming,
+              !input.networkOffline,
+              input.hasRoom,
+              input.hasEligibleAccounts else {
+            return .idle
+        }
+
+        if input.allParticipatingClaimed || input.manuallyPausedCurrentStage {
+            guard let boundary = input.nextBoundaryDate else {
+                return .idle
+            }
+            return .waitForNextBoundary(targetDate: boundary, stageLabel: input.nextStageLabel)
+        }
+
+        if input.roomIsLive == true {
+            if input.hasConfirmedUnfinished {
+                return .startNow
+            }
+            return .pollForLive(interval: max(10.0, livePollInterval))
+        }
+
+        return .pollForLive(interval: max(10.0, livePollInterval))
+    }
+}
+
 public enum AccountPolling {
     public static func run<Output: Sendable>(
         accounts: [Int64],

@@ -80,7 +80,7 @@ private struct WorkspaceRootView: View {
             if model.isMainWindowVisible {
                 AtmosphericCanvasView(
                     isGuarding: model.guarding,
-                    hasClaimable: model.hasClaimableRewards
+                    hasClaimable: model.needsManualClaimAttention
                 )
 
                 pageContent
@@ -225,7 +225,7 @@ private struct WorkspaceRootView: View {
     private func tabTitle(for page: SectionPage) -> String {
         switch page {
         case .activity:
-            model.claimableCount > 0 ? "挂宝 (\(model.claimableCount))" : "挂宝"
+            model.needsManualClaimAttention ? "挂宝 (\(model.claimableCount))" : "挂宝"
         case .accounts:
             model.accounts.isEmpty ? "账号" : "账号 · \(model.accounts.count)"
         case .logs:
@@ -392,6 +392,27 @@ private struct MenuBarPopoverView: View {
 
             menuBarActionRow(state: model.heroActionState)
 
+            if !model.accounts.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Label("开播自动开始", systemImage: model.autoStartOnLive ? "bolt.badge.clock.fill" : "bolt.badge.clock")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(model.autoStartOnLive ? Color.primary : Color.secondary)
+                        Spacer()
+                        Toggle("开播自动开始", isOn: $model.autoStartOnLive)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .controlSize(.mini)
+                    }
+                    if model.autoStartOnLive && !model.guarding {
+                        Text(model.autoStartStatusText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+            }
+
             HStack {
                 Button("打开主窗口") {
                     model.setMainWindowVisible(true)
@@ -480,17 +501,10 @@ private struct MenuBarPopoverView: View {
                         .disabled(model.refreshing || model.roomID == nil)
                 }
                 if let next = model.nextUpcomingStage {
-                    HStack(spacing: 6) {
-                        Label("\(next.label) · \(next.formattedStartTime)", systemImage: "calendar.badge.clock")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Toggle("下场自动开始", isOn: $model.autoStartNextStage)
-                            .toggleStyle(.checkbox)
-                            .controlSize(.small)
-                            .font(.caption)
-                    }
+                    Label("下一场 \(next.label) · \(next.formattedStartTime)", systemImage: "calendar.badge.clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
 
@@ -523,7 +537,7 @@ private struct MenuBarPopoverView: View {
         case .stopGuard, .startGuard:
             HStack(spacing: 8) {
                 if case .stopGuard = state.primary {
-                    Button("停止挂宝") { model.stopGuard() }
+                    Button("停止挂宝") { model.stopGuard(userInitiated: true) }
                         .dashboardActionButton(prominent: true, tint: .red)
                 } else if case let .startGuard(remaining) = state.primary {
                     let waitsForLive = state.roomIsOffline
