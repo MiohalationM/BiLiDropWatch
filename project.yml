@@ -23,5 +23,25 @@ targets:
         SWIFT_VERSION: "6.0"
         ARCHS: arm64
         CODE_SIGN_IDENTITY: "-"
-        MARKETING_VERSION: "1.2.1"
-        CURRENT_PROJECT_VERSION: 10
+        ENABLE_HARDENED_RUNTIME: YES
+        MARKETING_VERSION: "1.3.0"
+        CURRENT_PROJECT_VERSION: 11
+  BiLiDropWatchTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: App/Session.swift
+      - path: App/AppMetadata.swift
+      - path: AppTests/AppLogicTests.swift
+    dependencies:
+      - package: DropsCore
+    scheme:
+      testTargets:
+        - BiLiDropWatchTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.miohalationm.bilidropwatch.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        ARCHS: arm64
+        CODE_SIGN_IDENTITY: "-"

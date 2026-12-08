@@ -23,8 +23,15 @@ struct AccountsView: View {
                     }
                     Spacer()
                     HStack(spacing: 8) {
-                        Button("打开登录页") { model.openLoginInBrowser() }
-                            .dashboardActionButton()
+                        Button {
+                            model.openLoginInBrowser()
+                        } label: {
+                            Label("打开登录页", systemImage: "safari")
+                                .font(.callout)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .help("在系统浏览器中打开 B 站登录页，便于手动复制 Cookie")
                         Button("导入 Cookie") { importPresented = true }
                             .dashboardActionButton()
                         Button {
@@ -84,7 +91,7 @@ struct AccountsView: View {
             Button("取消", role: .cancel) {}
         } message: { account in
             Text(
-                model.guarding
+                model.isAccountActivelyGuarding(account.id)
                     ? "移除后将先停止 \(account.displayName) 当前的挂宝任务，并删除这台 Mac 钥匙串中的登录凭据。"
                     : "将从这台 Mac 的钥匙串移除 \(account.displayName) 的本地登录凭据。"
             )
@@ -93,14 +100,16 @@ struct AccountsView: View {
 
     private func accountCard(for account: Account) -> some View {
         let health = model.cookieHealthByID[account.id]
-        let needsLogin = model.accountsNeedingLogin.contains(account.id)
-        let activelyGuarding = model.isAccountActivelyGuarding(account.id)
+        let guardStatus = model.guardStatus(for: account.id)
+        let needsLogin = model.accountsNeedingLogin.contains(account.id) || guardStatus?.loginExpired == true
+        let activelyGuarding = model.isAccountActivelyGuarding(account.id) || guardStatus?.running == true
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Text(account.displayName)
                         .font(.headline)
-                    statusBadge(for: account.id)
+                        .lineLimit(1)
+                    statusBadge(for: account.id, guardStatus: guardStatus)
                     if let health, !health.isComplete {
                         Text(health.missingSummary ?? "凭据不完整")
                             .font(.caption2.weight(.medium))
@@ -108,18 +117,20 @@ struct AccountsView: View {
                             .padding(.vertical, 2)
                             .background(Color.orange.opacity(0.16), in: Capsule())
                             .foregroundStyle(.orange)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     if activelyGuarding {
-                        let liveBadge = activeGuardBadge
+                        let liveBadge = activeGuardBadge(for: guardStatus)
                         Label(liveBadge.text, systemImage: liveBadge.symbol)
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(liveBadge.color.opacity(0.14), in: Capsule())
                             .foregroundStyle(liveBadge.color)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-                Text("UID \(account.id) · \(syncStatus(for: account.id))")
+                Text("UID \(account.id) · \(syncStatus(for: account.id, guardStatus: guardStatus))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -152,10 +163,12 @@ struct AccountsView: View {
                     .padding(.vertical, 4)
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                     .foregroundStyle(Color.accentColor)
+                    .fixedSize(horizontal: true, vertical: false)
             } else {
                 Button("切换查看") { model.selectedID = account.id }
                     .dashboardActionButton()
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             Menu {
@@ -190,18 +203,19 @@ struct AccountsView: View {
     }
 
     @ViewBuilder
-    private func statusBadge(for uid: Int64) -> some View {
-        let label = statusLabel(for: uid)
+    private func statusBadge(for uid: Int64, guardStatus: AccountGuardSummary?) -> some View {
+        let label = statusLabel(for: uid, guardStatus: guardStatus)
         Text(label.text)
             .font(.caption2.weight(.medium))
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(label.color.opacity(0.15), in: Capsule())
             .foregroundStyle(label.color)
+            .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func statusLabel(for uid: Int64) -> (text: String, color: Color) {
-        if model.accountsNeedingLogin.contains(uid) {
+    private func statusLabel(for uid: Int64, guardStatus: AccountGuardSummary?) -> (text: String, color: Color) {
+        if model.accountsNeedingLogin.contains(uid) || guardStatus?.loginExpired == true {
             return ("需重新登录", .red)
         }
         switch model.statusByID[uid] {
@@ -212,20 +226,33 @@ struct AccountsView: View {
         }
     }
 
-    private var activeGuardBadge: (text: String, symbol: String, color: Color) {
-        if model.uiNetworkOffline { return ("网络断开", "wifi.slash", .orange) }
-        if model.uiIsWaitingForLive { return ("等待开播", "moon.stars", .indigo) }
+    private func activeGuardBadge(for guardStatus: AccountGuardSummary?) -> (text: String, symbol: String, color: Color) {
+        if guardStatus?.networkOffline == true || model.isNetworkOffline {
+            return ("网络断开", "wifi.slash", .orange)
+        }
+        if guardStatus?.waitingForLive == true {
+            return ("等待开播", "moon.stars", .indigo)
+        }
         return ("挂宝中", "dot.radiowaves.left.and.right", .green)
     }
 
-    private func syncStatus(for uid: Int64) -> String {
+    private func syncStatus(for uid: Int64, guardStatus: AccountGuardSummary?) -> String {
         let quick = model.accountQuickSummary(for: uid)
-        if model.guarding,
-           let live = model.telemetry.accountSummaries[uid],
-           quick != "已自动停止",
-           quick != "登录已过期",
-           quick != live,
-           (live.hasPrefix("在线 ") || live == "等待开播" || live == "网络已断开") {
+        guard model.guarding,
+              let status = guardStatus,
+              quick != "已自动停止",
+              quick != "登录已过期" else {
+            return quick
+        }
+        let live: String? = {
+            if status.networkOffline { return "网络已断开" }
+            if status.waitingForLive { return "等待开播" }
+            if status.running && status.targetWorkerCount > 0 {
+                return "在线 \(status.activeWorkerCount)/\(status.targetWorkerCount)"
+            }
+            return nil
+        }()
+        if let live, quick != live {
             return "\(quick) · \(live)"
         }
         return quick

@@ -115,7 +115,8 @@ public enum GuardActionResolver: Sendable {
             )
         }
 
-        if input.selectedAccountNeedsLogin && (input.allParticipatingNeedLogin || input.unfinishedParticipatingCount == 0) {
+        if input.allParticipatingNeedLogin
+            || (input.selectedAccountNeedsLogin && input.unfinishedParticipatingCount == 0) {
             return GuardActionPresentation(primary: .relogin, roomIsOffline: input.roomIsOffline)
         }
 
@@ -141,6 +142,18 @@ public enum GuardActionResolver: Sendable {
                     roomIsOffline: input.roomIsOffline
                 )
             }
+        }
+
+        // No healthy unfinished participating accounts remain and not all participating accounts are claimed:
+        // do not fall through to `.startGuard` when the remaining participating accounts need re-login.
+        if input.unfinishedParticipatingCount == 0 {
+            if input.claimableCount > 0 || input.isClaiming {
+                return GuardActionPresentation(
+                    primary: .claimAllPrimary(count: input.claimableCount, claiming: input.isClaiming),
+                    roomIsOffline: input.roomIsOffline
+                )
+            }
+            return GuardActionPresentation(primary: .relogin, roomIsOffline: input.roomIsOffline)
         }
 
         let remainingAccounts = ((input.selectedAccountAllClaimed || input.selectedAccountNeedsLogin) && input.unfinishedParticipatingCount > 0)

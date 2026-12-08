@@ -2,6 +2,10 @@ import AppKit
 import DropsCore
 import SwiftUI
 
+private func adaptiveTelemetryTint(for scheme: ColorScheme) -> Color {
+    scheme == .dark ? .cyan : Color(red: 0.0, green: 0.42, blue: 0.66)
+}
+
 struct GuardDashboardView: View {
     @Bindable var model: Workspace
     @Environment(\.colorScheme) private var scheme
@@ -115,6 +119,7 @@ struct GuardDashboardView: View {
                             .padding(.vertical, 4)
                             .background(Color.primary.opacity(0.08), in: Capsule())
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Menu {
@@ -155,25 +160,28 @@ struct GuardDashboardView: View {
             Divider().opacity(0.3)
 
             // Middle visual-center progress hero
+            let notParticipating = isSelectedAccountNotParticipatingInGuard
             HStack(alignment: .center, spacing: 20) {
                 WatchProgressRing(
                     stats: stats,
-                    highlightClaimable: model.needsManualClaimAttention
+                    highlightClaimable: model.needsManualClaimAttention,
+                    isNeutral: notParticipating && !stats.allClaimed && !stats.allCompleted && !(model.needsManualClaimAttention && stats.claimableCount > 0)
                 )
 
                 VStack(alignment: .leading, spacing: 6) {
                     HeroRunningEyebrowView(
                         telemetry: model.telemetry,
                         isGuarding: model.guarding,
+                        selectedAccountParticipating: !notParticipating,
                         networkOffline: model.uiNetworkOffline,
                         isAutoClaiming: model.isAutoClaimingInBackground,
                         highlightClaimable: model.needsManualClaimAttention,
                         stats: stats
                     )
-                    Text(progressHeadline(stats: stats))
+                    Text(progressHeadline(stats: stats, actionState: actionState, notParticipating: notParticipating))
                         .font(.title2.bold())
                         .lineLimit(2)
-                    Text(progressSubtitle(stats: stats))
+                    Text(progressSubtitle(stats: stats, notParticipating: notParticipating))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
@@ -184,11 +192,44 @@ struct GuardDashboardView: View {
             }
             .padding(.vertical, 2)
 
+            if notParticipating, let uid = model.selectedID {
+                let canJoin = !isSelectedAccountExpired && !(model.cookieHealthByID[uid].map { !$0.hasSessdata } ?? false)
+                HStack(spacing: 10) {
+                    Image(systemName: "person.badge.plus")
+                        .foregroundStyle(.secondary)
+                    Text("当前查看的账号未参与本次挂宝，其余参与账号仍在后台运行。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    if canJoin {
+                        Button("加入本次挂宝") {
+                            model.joinGuardingAccount(uid)
+                        }
+                        .dashboardActionButton(prominent: true, tint: .accentColor)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else if isSelectedAccountExpired {
+                        Button("重新登录") {
+                            model.beginLogin(replacing: uid)
+                        }
+                        .dashboardActionButton(prominent: true, tint: .orange)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(10)
+                .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
             if model.participatingAccounts.count > 1 {
                 participatingAccountsStrip
             }
 
-            let expiredAccountCount = max(model.telemetry.expiredAccountCount, model.multiAccountSummary.expiredCount)
+            let expiredAccountCount = max(
+                model.guardStatusByID.values.filter(\.loginExpired).count,
+                model.multiAccountSummary.expiredCount
+            )
             if expiredAccountCount > 0 {
                 expiredAccountsBanner(expiredCount: expiredAccountCount)
             }
@@ -235,16 +276,42 @@ struct GuardDashboardView: View {
 
     private func heroAccentColor(stats: OverallWatchProgress) -> Color {
         if model.uiNetworkOffline { return .orange }
+        if isSelectedAccountNotParticipatingInGuard {
+            if stats.allClaimed || stats.allCompleted { return .green }
+            if model.needsManualClaimAttention { return .orange }
+            return .secondary
+        }
         if model.uiIsWaitingForLive && !stats.allClaimed && !model.needsManualClaimAttention { return .indigo }
         if model.guarding || stats.allClaimed || stats.allCompleted { return .green }
         if model.needsManualClaimAttention { return .orange }
         return .accentColor
     }
 
+    private var isSelectedAccountNotParticipatingInGuard: Bool {
+        guard model.guarding, let uid = model.selectedID else { return false }
+        if model.isAccountActivelyGuarding(uid) { return false }
+        if model.guardStatus(for: uid)?.running == true { return false }
+        if model.completedInSessionAccountIDs.contains(uid) { return false }
+        return !model.participatingAccounts.contains(where: { $0.id == uid })
+    }
+
     private var isSelectedAccountExpired: Bool {
         guard let uid = model.selectedID else { return false }
         if model.accountsNeedingLogin.contains(uid) { return true }
+        if model.guardStatus(for: uid)?.loginExpired == true { return true }
         return model.participatingAccountInputs.first { $0.accountID == uid }?.loginExpired == true
+    }
+
+    private var reloginTargetUID: Int64? {
+        if let uid = model.selectedID, isSelectedAccountExpired {
+            return uid
+        }
+        if let expired = model.participatingAccounts.first(where: {
+            model.accountsNeedingLogin.contains($0.id) || model.guardStatus(for: $0.id)?.loginExpired == true
+        }) {
+            return expired.id
+        }
+        return model.selectedID
     }
 
     private func expiredAccountsBanner(expiredCount: Int) -> some View {
@@ -403,7 +470,7 @@ struct GuardDashboardView: View {
 
         case .relogin:
             Button {
-                if let uid = model.selectedID {
+                if let uid = reloginTargetUID {
                     model.beginLogin(replacing: uid)
                 }
             } label: {
@@ -502,6 +569,7 @@ struct GuardDashboardView: View {
             .padding(.vertical, 2.5)
             .background(Color.primary.opacity(model.guarding ? 0.04 : 0.07), in: Capsule())
             .foregroundStyle(.secondary)
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .disabled(model.guarding)
@@ -561,14 +629,17 @@ struct GuardDashboardView: View {
 
     private var coverPlaceholder: some View {
         LinearGradient(
-            colors: [Color.cyan.opacity(0.32), Color.indigo.opacity(0.38)],
+            colors: [
+                adaptiveTelemetryTint(for: scheme).opacity(scheme == .dark ? 0.34 : 0.58),
+                Color.indigo.opacity(scheme == .dark ? 0.40 : 0.64),
+            ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
         .overlay {
             Image(systemName: "tv")
                 .font(.callout)
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(.white.opacity(0.9))
         }
     }
 
@@ -591,25 +662,41 @@ struct GuardDashboardView: View {
     }
 
     private var idleConfigCard: some View {
-        let presets = [10, 50, 100, 200]
+        let presets = [1, 10, 50, 100, 200]
         let isCustomPreset = !presets.contains(model.watchThreads)
         let isCompleted = model.heroActionState.showsCompletedBadge
+        let isStandby = model.isAutoStartStandby
         let routePresentation = model.idleRoutePresentation
+        let standbyTint = adaptiveTelemetryTint(for: scheme)
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Text("挂宝设置")
                     .font(.headline)
                 Spacer()
-                Text(isCompleted ? "已完成" : "未运行")
+                if isStandby {
+                    HStack(spacing: 5) {
+                        CalmPulseDot(color: standbyTint)
+                        Text("待机监听中")
+                    }
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(
-                        isCompleted ? Color.green.opacity(0.14) : Color.primary.opacity(0.06),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(isCompleted ? Color.green : Color.secondary)
+                    .background(standbyTint.opacity(0.14), in: Capsule())
+                    .foregroundStyle(standbyTint)
+                    .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Text(isCompleted ? "已完成" : "未运行")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            isCompleted ? Color.green.opacity(0.14) : Color.primary.opacity(0.06),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isCompleted ? Color.green : Color.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
 
             Divider().opacity(0.3)
@@ -648,7 +735,7 @@ struct GuardDashboardView: View {
                     .foregroundStyle(.secondary)
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     ForEach(presets, id: \.self) { preset in
                         let isSelected = model.watchThreads == preset
                         Button("\(preset)") {
@@ -677,8 +764,9 @@ struct GuardDashboardView: View {
                         customThreadsPopoverPresented = true
                     }
                     .font(.caption.weight(isCustomPreset ? .semibold : .regular))
-                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 6)
+                    .fixedSize(horizontal: true, vertical: false)
                     .background(
                         isCustomPreset ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05),
                         in: Capsule()
@@ -769,6 +857,7 @@ struct GuardDashboardView: View {
             .padding(.vertical, 2)
             .background((info.isLive ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
             .foregroundStyle(info.isLive ? Color.green : Color.secondary)
+            .fixedSize(horizontal: true, vertical: false)
         } else if model.roomID == nil {
             Text("房间号无效")
                 .font(.caption.weight(.medium))
@@ -776,6 +865,7 @@ struct GuardDashboardView: View {
                 .padding(.vertical, 2)
                 .background(Color.orange.opacity(0.15), in: Capsule())
                 .foregroundStyle(Color.orange)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -871,9 +961,38 @@ struct GuardDashboardView: View {
         return .secondary
     }
 
-    private func progressHeadline(stats: OverallWatchProgress) -> String {
-        if model.accounts.isEmpty { return "请先登录 B 站账号" }
+    private func progressHeadline(
+        stats: OverallWatchProgress,
+        actionState: GuardActionPresentation,
+        notParticipating: Bool
+    ) -> String {
+        if model.accounts.isEmpty || actionState.primary == .signIn { return "请先登录 B 站账号" }
+        if model.roomID == nil { return "请先设置有效的直播间" }
+
         let summary = model.multiAccountSummary
+        if actionState.primary == .relogin {
+            return isSelectedAccountExpired ? "当前账号登录已过期，请重新登录" : "参与账号登录已过期，请重新登录"
+        }
+
+        if notParticipating {
+            if stats.allClaimed {
+                return summary.unfinishedCount > 0 ? "当前账号已领完 · 其余账号挂宝中" : "当前场次奖励已全部领完"
+            }
+            if isSelectedAccountExpired { return "当前账号登录已过期" }
+            if stats.claimableCount > 0 { return "有 \(stats.claimableCount) 个奖励可领取" }
+            if let remaining = stats.remaining, remaining > 0 {
+                return "当前账号未参与挂宝 · 差 \(ActivityParser.formatMinutes(remaining)) 分钟"
+            }
+            return "当前账号未参与本次挂宝"
+        }
+
+        if !model.guarding && isSelectedAccountExpired {
+            if case let .startGuard(remaining?) = actionState.primary {
+                return "当前账号需重新登录 · 其余 \(remaining) 个账号可挂宝"
+            }
+            return "当前账号登录已过期，请重新登录"
+        }
+
         if stats.allClaimed {
             if model.guarding && summary.unfinishedCount > 0 {
                 return "当前账号已领完 · 其余 \(summary.unfinishedCount) 个账号挂宝中"
@@ -895,17 +1014,29 @@ struct GuardDashboardView: View {
         }
         if model.guarding { return "正在累计观看时长…" }
         if model.refreshing { return "正在同步活动进度…" }
+        if actionState.roomIsOffline {
+            return model.isAutoStartStandby ? "直播间未开播 · 待机监听中" : "直播间未开播，点击「等待开播」守候"
+        }
+        if model.uiNetworkOffline { return "网络已断开，恢复后可开始挂宝" }
+        if model.isAutoStartStandby { return "待机监听中，开播后自动开始" }
+        if case let .startGuard(remaining?) = actionState.primary {
+            return "准备就绪，可挂其余 \(remaining) 个账号"
+        }
         return "准备就绪，点击「开始挂宝」"
     }
 
-    private func progressSubtitle(stats: OverallWatchProgress) -> String {
+    private func progressSubtitle(stats: OverallWatchProgress, notParticipating: Bool) -> String {
         if model.accounts.isEmpty { return "支持扫码登录或手动导入 Cookie" }
+        if model.roomID == nil { return "点击上方房间号输入纯数字房间号或 live.bilibili.com 链接" }
         let summary = model.multiAccountSummary
-        let expiredCount = max(model.telemetry.expiredAccountCount, summary.expiredCount)
+        let expiredCount = max(
+            model.guardStatusByID.values.filter(\.loginExpired).count,
+            summary.expiredCount
+        )
         var pieces: [String] = []
 
         // Standby / offline states replace the progress breakdown with calm, actionable context.
-        if model.guarding, !stats.allClaimed, stats.claimableCount == 0 {
+        if model.guarding, !notParticipating, !stats.allClaimed, stats.claimableCount == 0 {
             if model.uiNetworkOffline {
                 pieces.append("恢复联网后自动重连")
                 if stats.target > 0, stats.hasConfirmedProgress {
@@ -914,7 +1045,7 @@ struct GuardDashboardView: View {
                 if expiredCount > 0 { pieces.append("\(expiredCount) 个账号登录已过期") }
                 return pieces.joined(separator: " · ")
             }
-            if model.telemetry.isWaitingForLive {
+            if model.uiIsWaitingForLive {
                 pieces.append(model.uiStandbyReadySummary + "待命")
                 pieces.append(model.uiLastRoomCheckText)
                 if expiredCount > 0 { pieces.append("\(expiredCount) 个账号登录已过期") }
@@ -943,13 +1074,13 @@ struct GuardDashboardView: View {
         } else if stats.allClaimed, model.heroActionState.primary != .completedResting, let next = model.nextUpcomingStage {
             pieces.append("下一场 \(next.label) · \(next.formattedStartTime)")
         }
-        if model.guarding {
+        if model.guarding && !notParticipating {
             if let eta = model.selectedAccountETA {
                 pieces.append(eta.summaryText)
             } else if stats.allClaimed, summary.unfinishedCount > 0, let eta = model.overallSessionETA {
                 pieces.append("其余账号" + eta.summaryText)
             }
-        } else {
+        } else if !model.guarding {
             if let lastSession = model.currentRoomLastSessionSummary {
                 pieces.append(lastSession.completedAllRewards
                     ? lastSession.formattedSentenceText
@@ -1001,7 +1132,7 @@ struct GuardDashboardView: View {
                     Button("重新识别", action: model.rediscover)
                         .dashboardActionButton()
                         .controlSize(.small)
-                        .disabled(model.roomID == nil)
+                        .disabled(model.roomID == nil || model.account == nil)
                     Button(highlightManualClaimButton ? "前往领取" : "活动页", action: model.openActivity)
                         .dashboardActionButton(
                             prominent: highlightManualClaimButton,
@@ -1032,11 +1163,6 @@ struct GuardDashboardView: View {
                         Divider()
                         Toggle("自动领奖", isOn: $model.autoClaim)
                             .help("关闭后仅累计观看时长，奖励需手动点击领取")
-                        Toggle("系统通知（总开关）", isOn: Binding(
-                            get: { model.notificationPrefs.enabled },
-                            set: { model.setLocalNotificationsEnabled($0) }
-                        ))
-                        .help("细分通知类别可在工具栏铃铛中设置")
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .font(.body)
@@ -1048,7 +1174,7 @@ struct GuardDashboardView: View {
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("更多活动与通知选项")
+                    .help("更多活动与领奖选项")
                 }
             }
 
@@ -1182,6 +1308,8 @@ struct GuardDashboardView: View {
 private struct WatchProgressRing: View {
     let stats: OverallWatchProgress
     let highlightClaimable: Bool
+    var isNeutral: Bool = false
+    @Environment(\.colorScheme) private var scheme
 
     private var ratio: Double {
         if stats.allClaimed || stats.allCompleted { return 1.0 }
@@ -1192,7 +1320,8 @@ private struct WatchProgressRing: View {
     private var ringTint: Color {
         if stats.allClaimed || stats.allCompleted { return .green }
         if highlightClaimable && stats.claimableCount > 0 { return .orange }
-        return .cyan
+        if isNeutral { return .secondary }
+        return adaptiveTelemetryTint(for: scheme)
     }
 
     private var gradient: AngularGradient {
@@ -1202,7 +1331,11 @@ private struct WatchProgressRing: View {
         if highlightClaimable && stats.claimableCount > 0 {
             return AngularGradient(colors: [.orange, .yellow, .orange], center: .center)
         }
-        return AngularGradient(colors: [.cyan, .blue, .indigo, .cyan], center: .center)
+        if isNeutral {
+            return AngularGradient(colors: [.secondary.opacity(0.6), .secondary.opacity(0.85), .secondary.opacity(0.6)], center: .center)
+        }
+        let primary = adaptiveTelemetryTint(for: scheme)
+        return AngularGradient(colors: [primary, .blue, .indigo, primary], center: .center)
     }
 
     var body: some View {
@@ -1258,23 +1391,32 @@ private struct TelemetryMetricTile: View {
             Text(label)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(value)
                 .font(.callout.weight(.bold).monospacedDigit())
                 .foregroundStyle(accent)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
             if let detail, !detail.isEmpty {
                 Text(detail)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 9)
         .padding(.vertical, 9)
         .insetWell(cornerRadius: 12)
+    }
+}
+
+private struct RecentRoomsHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
@@ -1282,25 +1424,37 @@ private struct RoomSwitcherPopover: View {
     let model: Workspace
     @Binding var roomDraft: String
     @Binding var isPresented: Bool
+    @State private var validationError: String?
+    @State private var recentListHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("切换直播间")
                 .font(.headline)
 
-            HStack(spacing: 8) {
-                TextField("房间号或直播间链接", text: $roomDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .monospacedDigit()
-                    .onSubmit(applyRoom)
-                Button("切换", action: applyRoom)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(roomDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    TextField("房间号或直播间链接", text: $roomDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .monospacedDigit()
+                        .onSubmit(applyRoom)
+                    Button("切换", action: applyRoom)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(roomDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let validationError {
+                    Label(validationError, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if model.roomID != Bilibili.defaultRoom {
                 Button("恢复默认房间（\(Bilibili.defaultRoom)）") {
+                    validationError = nil
                     roomDraft = Bilibili.defaultRoom
                     model.selectRoom(Bilibili.defaultRoom)
                     isPresented = false
@@ -1321,16 +1475,36 @@ private struct RoomSwitcherPopover: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(rooms) { item in
-                        roomRow(item)
+                let targetHeight = recentListHeight > 0
+                    ? min(recentListHeight, 240)
+                    : min(CGFloat(rooms.count) * 46, 240)
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(rooms) { item in
+                            roomRow(item)
+                        }
+                    }
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: RecentRoomsHeightPreferenceKey.self, value: proxy.size.height)
+                        }
+                    )
+                    .animation(.easeInOut(duration: 0.18), value: rooms.map(\.id))
+                }
+                .onPreferenceChange(RecentRoomsHeightPreferenceKey.self) { height in
+                    if height > 0, abs(height - recentListHeight) > 0.5 {
+                        recentListHeight = height
                     }
                 }
-                .animation(.easeInOut(duration: 0.18), value: rooms.map(\.id))
+                .frame(height: targetHeight)
+                .frame(maxHeight: 240)
             }
         }
         .padding(16)
         .frame(width: 320)
+        .onChange(of: roomDraft) { _, _ in
+            validationError = nil
+        }
     }
 
     private func roomRow(_ item: RecentRoom) -> some View {
@@ -1340,6 +1514,7 @@ private struct RoomSwitcherPopover: View {
 
         return HStack(spacing: 6) {
             Button {
+                validationError = nil
                 roomDraft = item.id
                 model.selectRoom(item.id)
                 isPresented = false
@@ -1360,6 +1535,7 @@ private struct RoomSwitcherPopover: View {
                                     .padding(.vertical, 1)
                                     .background(Color.purple.opacity(0.14), in: Capsule())
                                     .foregroundStyle(.purple)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .help("该直播间已保存手动指定的活动页或任务 ID，切换回来时自动恢复")
                             }
                         }
@@ -1400,6 +1576,11 @@ private struct RoomSwitcherPopover: View {
     private func applyRoom() {
         let trimmed = roomDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard Bilibili.roomID(trimmed) != nil else {
+            validationError = "请输入纯数字房间号或 live.bilibili.com 链接"
+            return
+        }
+        validationError = nil
         model.selectRoom(trimmed)
         isPresented = false
     }
@@ -1409,6 +1590,30 @@ private struct CustomThreadsPopover: View {
     let model: Workspace
     @Binding var threadsText: String
     @Binding var isPresented: Bool
+
+    private var parsedThreads: Int? {
+        let trimmed = threadsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let value = Int(trimmed) else { return nil }
+        return value
+    }
+
+    private var validationMessage: String? {
+        let trimmed = threadsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "请输入 1–\(WatchOptions.maxWatchThreads) 之间的整数"
+        }
+        guard let value = Int(trimmed) else {
+            return "请输入有效整数（1–\(WatchOptions.maxWatchThreads)）"
+        }
+        if value < 1 || value > WatchOptions.maxWatchThreads {
+            return "路数须在 1–\(WatchOptions.maxWatchThreads) 之间"
+        }
+        return nil
+    }
+
+    private var isInputValid: Bool {
+        validationMessage == nil && parsedThreads != nil
+    }
 
     var body: some View {
         let count = model.participatingAccounts.count
@@ -1433,19 +1638,30 @@ private struct CustomThreadsPopover: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(!isInputValid)
             }
 
-            if let breakdown = model.idleRoutePresentation.breakdownText {
-                Text("当前每号 \(model.watchThreads) 路 \(breakdown)")
+            if let validationMessage {
+                Label(validationMessage, systemImage: "exclamationmark.circle.fill")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if count > 1, let preview = parsedThreads {
+                let total = preview * count
+                Label(
+                    "每号 \(preview) 路 × \(count) 号 = 共 \(total) 路",
+                    systemImage: "person.2.fill"
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(total > 100 ? Color.orange : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 6) {
-                ForEach([100, 300, 500, 1000], id: \.self) { count in
-                    Button("\(count) 路") {
-                        model.watchThreads = count
-                        threadsText = String(count)
+                ForEach([100, 300, 500, 1000], id: \.self) { preset in
+                    Button("\(preset) 路") {
+                        model.watchThreads = preset
+                        threadsText = String(preset)
                         isPresented = false
                     }
                     .controlSize(.small)
@@ -1454,16 +1670,16 @@ private struct CustomThreadsPopover: View {
             }
         }
         .padding(16)
-        .frame(width: 280)
+        .frame(width: 290)
     }
 
     private func applyThreads() {
-        let digits = threadsText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let parsed = Int(digits) {
-            let clamped = min(max(parsed, 1), WatchOptions.maxWatchThreads)
-            model.watchThreads = clamped
-            threadsText = String(clamped)
+        guard let parsed = parsedThreads,
+              (1...WatchOptions.maxWatchThreads).contains(parsed) else {
+            return
         }
+        model.watchThreads = parsed
+        threadsText = String(parsed)
         isPresented = false
     }
 }
@@ -1541,7 +1757,7 @@ private struct LootRewardTile: View {
     private var accentColor: Color {
         if node.isReceived { return .green }
         if showsManualClaimHighlight { return .orange }
-        return .cyan
+        return adaptiveTelemetryTint(for: scheme)
     }
 
     private var progressRatio: Double {
@@ -1624,7 +1840,11 @@ private struct LootRewardTile: View {
             return AnyShapeStyle(Color.orange)
         }
         return AnyShapeStyle(
-            LinearGradient(colors: [.cyan, .blue], startPoint: .leading, endPoint: .trailing)
+            LinearGradient(
+                colors: [adaptiveTelemetryTint(for: scheme), .blue],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
         )
     }
 
@@ -1702,6 +1922,7 @@ private struct LootRewardTile: View {
                 .padding(.vertical, 3)
                 .background(Color.green.opacity(0.14), in: Capsule())
                 .foregroundStyle(.green)
+                .fixedSize(horizontal: true, vertical: false)
         } else if node.isClaimable {
             if autoClaimHandling {
                 Text(isClaiming ? "自动领奖中" : "待自动领奖")
@@ -1710,26 +1931,33 @@ private struct LootRewardTile: View {
                     .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(Color.accentColor)
+                    .fixedSize(horizontal: true, vertical: false)
             } else {
                 Button(isClaiming ? "领取中" : "领取", action: onClaim)
                     .dashboardActionButton(prominent: true, tint: .orange)
                     .controlSize(.small)
                     .disabled(isClaiming)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         } else if node.current != nil, let remaining = node.remainingMinutes {
             if remaining <= 0 {
                 Text("待开放")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
             } else {
-                Text("差 \(ActivityParser.formatMinutes(remaining))m")
+                let formatted = ActivityParser.formatMinutes(remaining)
+                Text("差 \(formatted)m")
                     .font(.caption.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel("还差 \(formatted) 分钟")
             }
         } else {
             Text("待更新")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 }
@@ -1737,13 +1965,23 @@ private struct LootRewardTile: View {
 private struct HeroRunningEyebrowView: View {
     let telemetry: GuardTelemetryModel
     let isGuarding: Bool
+    let selectedAccountParticipating: Bool
     let networkOffline: Bool
     let isAutoClaiming: Bool
     let highlightClaimable: Bool
     let stats: OverallWatchProgress
 
     var body: some View {
-        if isGuarding && networkOffline {
+        if isGuarding && !selectedAccountParticipating {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.secondary)
+                    .frame(width: 7, height: 7)
+                Text("未参与当前挂宝")
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+        } else if isGuarding && networkOffline {
             HStack(spacing: 6) {
                 Image(systemName: "wifi.slash")
                     .font(.caption2.weight(.bold))
@@ -1794,6 +2032,8 @@ private struct LiveTelemetryCardContent: View {
     let telemetry: GuardTelemetryModel
     let compact: Bool
     let onOpenDetails: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var accountsPopoverPresented = false
 
     private enum Phase {
         case running
@@ -1945,34 +2185,72 @@ private struct LiveTelemetryCardContent: View {
 
     private var runningTiles: some View {
         let routePresentation = model.activeRoutePresentation
+        let rateTint = adaptiveTelemetryTint(for: scheme)
+        let useWideTwoColumn = routePresentation.tileDetail != nil || telemetry.networkBadgeText.count > 7
         return VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 8) {
-                TelemetryMetricTile(
-                    label: routePresentation.tileLabel,
-                    value: routePresentation.tileValue,
-                    detail: routePresentation.tileDetail,
-                    accent: routeAccent
-                )
-                TelemetryMetricTile(
-                    label: "实测速度",
-                    value: telemetry.networkBadgeText,
-                    detail: telemetry.formattedSessionAverageTileDetail,
-                    accent: .cyan
-                )
-                .help(telemetry.formattedSessionAverageTooltip ?? "按近 3 分钟进度增量计算的实时速度；稳定后下方会显示本轮平均倍数")
-                TelemetryMetricTile(
-                    label: "已运行",
-                    value: elapsedText,
-                    accent: .primary
-                )
+            if useWideTwoColumn {
+                HStack(alignment: .top, spacing: 8) {
+                    TelemetryMetricTile(
+                        label: routePresentation.tileLabel,
+                        value: routePresentation.tileValue,
+                        detail: routePresentation.tileDetail,
+                        accent: routeAccent
+                    )
+                    TelemetryMetricTile(
+                        label: "实测速度",
+                        value: telemetry.networkBadgeText,
+                        detail: telemetry.formattedSessionAverageTileDetail,
+                        accent: rateTint
+                    )
+                    .help(telemetry.formattedSessionAverageTooltip ?? "按近 3 分钟进度增量计算的实时速度；稳定后下方会显示本轮平均倍数")
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "timer")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("已运行")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(elapsedText)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .insetWell(cornerRadius: 10)
+            } else {
+                HStack(alignment: .top, spacing: 8) {
+                    TelemetryMetricTile(
+                        label: routePresentation.tileLabel,
+                        value: routePresentation.tileValue,
+                        detail: routePresentation.tileDetail,
+                        accent: routeAccent
+                    )
+                    TelemetryMetricTile(
+                        label: "实测速度",
+                        value: telemetry.networkBadgeText,
+                        detail: telemetry.formattedSessionAverageTileDetail,
+                        accent: rateTint
+                    )
+                    .help(telemetry.formattedSessionAverageTooltip ?? "按近 3 分钟进度增量计算的实时速度；稳定后下方会显示本轮平均倍数")
+                    TelemetryMetricTile(
+                        label: "已运行",
+                        value: elapsedText,
+                        accent: .primary
+                    )
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .fixedSize(horizontal: false, vertical: true)
 
             if let etaLine {
                 HStack(spacing: 6) {
                     Image(systemName: "hourglass")
                         .font(.caption)
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(rateTint)
                     Text(etaLine)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -2064,72 +2342,126 @@ private struct LiveTelemetryCardContent: View {
                 return ("bolt.shield.fill", .green, "后台防休眠运行中 · \(model.activeGuardingAccountsSummary)")
             }
         }()
-        return HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.caption)
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 0)
+        return HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.caption)
+                    .foregroundStyle(tint)
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if model.accounts.count > 1 {
+                Button("管理账号") { accountsPopoverPresented = true }
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("挂宝期间实时勾选加入或取消停止账号")
+                    .popover(isPresented: $accountsPopoverPresented, arrowEdge: .top) {
+                        AccountsPickerPopover(
+                            model: model,
+                            isPresented: $accountsPopoverPresented
+                        )
+                    }
+            } else {
+                Button("账号") { model.page = .accounts }
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
         }
     }
 }
 
-/// Auto-start toggle shared by the idle config card and the live telemetry card.
+/// Auto-start toggle and non-default strategy indicators shared by idle and live right cards.
 private struct StrategyControlsView: View {
     @Bindable var model: Workspace
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Image(systemName: model.autoStartOnLive ? "bolt.badge.clock.fill" : "bolt.badge.clock")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(model.autoStartOnLive ? Color.accentColor : Color.secondary)
-                    Text("开播自动开始")
-                        .font(.callout.weight(.medium))
+        let badges = model.nonDefaultStrategyBadges
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Image(systemName: model.autoStartOnLive ? "bolt.badge.clock.fill" : "bolt.badge.clock")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(model.autoStartOnLive ? Color.accentColor : Color.secondary)
+                        Text("开播自动开始")
+                            .font(.callout.weight(.medium))
+                    }
+                    Text(model.autoStartStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(model.autoStartStatusText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                Toggle("开播自动开始", isOn: $model.autoStartOnLive)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
             }
-            Spacer(minLength: 6)
-            Toggle("开播自动开始", isOn: $model.autoStartOnLive)
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .insetWell(cornerRadius: 12)
+            .help("开启后，直播间开播且当前场次尚未领完时将自动开始挂宝（空闲守候不阻止 Mac 休眠）")
+
+            if !badges.isEmpty {
+                StageTabFlowLayout(spacing: 6, lineSpacing: 5) {
+                    ForEach(badges, id: \.self) { badge in
+                        let isAutoClaimOff = badge.contains("领奖")
+                        let tint: Color = isAutoClaimOff ? .orange : .purple
+                        let symbol = isAutoClaimOff ? "hand.tap" : (badge.contains("任务") ? "number" : "link")
+                        Label(badge, systemImage: symbol)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(tint.opacity(0.13), in: Capsule())
+                            .foregroundStyle(tint)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(isAutoClaimOff
+                                ? "自动领奖已关闭，可在「掉宝奖励」右上角「…」重新开启"
+                                : "当前直播间已配置手动活动或任务 ID，可在「掉宝奖励」右上角「…」调整")
+                    }
+                }
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .insetWell(cornerRadius: 12)
-        .help("开启后，直播间开播且当前场次尚未领完时将自动开始挂宝（空闲守候不阻止 Mac 休眠）")
     }
 }
 
 /// Soft breathing status dot for calm standby states (never alarming).
 private struct CalmPulseDot: View {
     let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breathing = false
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(color.opacity(0.28))
-                .frame(width: 11, height: 11)
-                .scaleEffect(breathing ? 1.0 : 0.55)
-                .opacity(breathing ? 0.0 : 0.9)
+            if !reduceMotion {
+                Circle()
+                    .fill(color.opacity(0.28))
+                    .frame(width: 11, height: 11)
+                    .scaleEffect(breathing ? 1.0 : 0.55)
+                    .opacity(breathing ? 0.0 : 0.9)
+            }
             Circle()
                 .fill(color)
                 .frame(width: 7, height: 7)
         }
         .frame(width: 11, height: 11)
         .onAppear {
+            guard !reduceMotion else { return }
             withAnimation(.easeOut(duration: 1.8).repeatForever(autoreverses: false)) {
                 breathing = true
+            }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                breathing = false
+            } else {
+                withAnimation(.easeOut(duration: 1.8).repeatForever(autoreverses: false)) {
+                    breathing = true
+                }
             }
         }
         .accessibilityHidden(true)
@@ -2143,8 +2475,8 @@ struct NotificationSettingsPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: model.notificationPrefs.enabled ? "bell.badge.fill" : "bell.slash")
-                    .foregroundStyle(model.notificationPrefs.enabled ? Color.accentColor : Color.secondary)
+                Image(systemName: model.isNotificationDenied ? "bell.slash" : (model.notificationPrefs.enabled ? "bell.badge.fill" : "bell.slash"))
+                    .foregroundStyle(model.isNotificationDenied ? Color.orange : (model.notificationPrefs.enabled ? Color.accentColor : Color.secondary))
                 Text("系统通知")
                     .font(.headline)
                 Spacer()
@@ -2154,10 +2486,38 @@ struct NotificationSettingsPopover: View {
                     .controlSize(.small)
             }
 
-            Text("通过 macOS 通知中心提醒关键事件，首次开启会请求系统授权。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if model.isNotificationDenied {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.callout)
+                        Text("macOS 已拒绝通知权限，开启后也无法弹出系统提醒。请在「系统设置 › 通知」中允许 \(AppMetadata.appName) 发送通知。")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack {
+                        Spacer()
+                        Button("前往系统设置") {
+                            model.openSystemNotificationSettings()
+                        }
+                        .dashboardActionButton(prominent: true, tint: .orange)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+                }
+            } else {
+                Text("通过 macOS 通知中心提醒关键事件，首次开启会请求系统授权。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             Divider()
 
@@ -2186,6 +2546,9 @@ struct NotificationSettingsPopover: View {
         }
         .padding(16)
         .frame(width: 310)
+        .onAppear {
+            model.refreshNotificationAuthorizationStatus()
+        }
     }
 
     private func categoryToggle(title: String, detail: String, symbol: String, isOn: Binding<Bool>) -> some View {

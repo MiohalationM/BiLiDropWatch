@@ -583,9 +583,14 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
     await multi.start()
     await multi.awaitStartForTest()
-    try await Task.sleep(nanoseconds: 60_000_000)
-    let snap = await multi.snapshot()
+    var snap = await multi.snapshot()
+    for _ in 0..<200 {
+        snap = await multi.snapshot()
+        if snap.totalAccepted == 2 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     _ = await multi.stop()
+    #expect(snap.totalAccepted == 2)
 
     let forbidden = ["x25Kn", "心跳", "heartbeat_interval", "secret_rule", "实绩样本"]
     for term in forbidden {
@@ -626,15 +631,13 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
 
     let calls = await backend.calls
     let r1Calls = calls.filter { $0.hasPrefix("r1:") }
-    #expect(r1Calls.count >= 4)
+    #expect(r1Calls.count >= 5)
     #expect(r1Calls[0] == "r1:roomEntryAction")
     #expect(r1Calls[1] == "r1:getRoomInfo")
     #expect(r1Calls[2] == "r1:x25Kn/E")
     #expect(r1Calls[3].hasPrefix("r1:x25Kn/X:seq=1:ets=100:key=sec-1"))
     // When x25Kn/X omits rotation fields, previous ets and secretKey are preserved
-    if r1Calls.count >= 5 {
-        #expect(r1Calls[4].hasPrefix("r1:x25Kn/X:seq=2:ets=100:key=sec-1"))
-    }
+    #expect(r1Calls[4].hasPrefix("r1:x25Kn/X:seq=2:ets=100:key=sec-1"))
 }
 
 @Test func roomEntryFailureBlocksX25KnEnter() async throws {
@@ -738,19 +741,24 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
 
     // Transient 0 dip must NOT drop confirmed progress or pollute rate
     let syncsBeforeDip = await backend.calls.filter { $0 == "main:totalv2" }.count
-    clock.advance(by: 30)
     await backend.setActivityNodes([
         ActivityTaskNode(id: "cp-1", parentTaskID: "p1", taskName: "观看直播", current: 0, target: 60, taskStatus: 1, groupLabel: "12月2日")
     ])
+    clock.advance(by: 30)
+    var snap2 = await watcher.snapshot()
     for _ in 0..<200 {
         let syncsNow = await backend.calls.filter { $0 == "main:totalv2" }.count
-        if syncsNow > syncsBeforeDip { break }
+        snap2 = await watcher.snapshot()
+        if syncsNow > syncsBeforeDip, let rate = snap2.serverCreditRate, abs(rate - (5.0 / 1.5)) < 0.1 {
+            break
+        }
         try await Task.sleep(nanoseconds: 10_000_000)
     }
-    let snap2 = await watcher.snapshot()
     await watcher.stop()
     _ = await watcher.waitForStop(timeout: 1.0)
     #expect(snap2.focusedGroup?.nodes.first?.current == 15)
+    let rateAfterDip = try #require(snap2.serverCreditRate)
+    #expect(abs(rateAfterDip - (5.0 / 1.5)) < 0.1)
 }
 
 @Test func manualRefreshAndBatchClaimPreserveActivityProgress() async {
@@ -998,7 +1006,10 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
     )
 
     await watcher.start()
-    try await Task.sleep(nanoseconds: 70_000_000)
+    for _ in 0..<200 {
+        if await backend.calls.contains("main:claimUser:legacy-manual-1") { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
     await watcher.awaitClaimForTest()
     await watcher.stop()
     _ = await watcher.waitForStop(timeout: 1.0)
@@ -1166,9 +1177,13 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
 
     await coord.start()
     await coord.awaitStartForTest()
-    try await Task.sleep(nanoseconds: 40_000_000)
+    var snap = await coord.snapshot(includeWorkers: false)
+    for _ in 0..<200 {
+        snap = await coord.snapshot(includeWorkers: false)
+        if !snap.running && snap.accounts.allSatisfy(\.loginExpired) { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
 
-    let snap = await coord.snapshot(includeWorkers: false)
     #expect(snap.running == false)
     #expect(snap.accounts.allSatisfy { $0.loginExpired })
     _ = await coord.stop()
@@ -1194,7 +1209,11 @@ private func fastTiming(clock: VirtualClock? = nil) -> WatchTimingConfig {
 
     await coord.start()
     await coord.awaitStartForTest()
-    try await Task.sleep(nanoseconds: 40_000_000)
+    for _ in 0..<200 {
+        let snap = await coord.snapshot(includeWorkers: false)
+        if snap.totalAccepted == 4 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
 
     let stillActive = await coord.stopAccount(1)
     #expect(stillActive == true)
@@ -1513,7 +1532,14 @@ func singleAndBatchClaimsShareOneSlotPerAccount(singleFirst: Bool) async {
     )
 
     await watcher.start()
-    try await Task.sleep(nanoseconds: 50_000_000)
+    var waitingSnap = await watcher.snapshot(includeWorkers: false)
+    for _ in 0..<200 {
+        waitingSnap = await watcher.snapshot(includeWorkers: false)
+        if waitingSnap.isWaitingForLive && waitingSnap.waitingCount == 20 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    #expect(waitingSnap.isWaitingForLive == true)
+    #expect(waitingSnap.waitingCount == 20)
     // While waiting offline, zero route clients should have been created!
     #expect(routeFactoryCount.current() == 0)
 
@@ -1566,9 +1592,13 @@ func singleAndBatchClaimsShareOneSlotPerAccount(singleFirst: Bool) async {
 
     await coord.start()
     await coord.awaitStartForTest()
-    try await Task.sleep(nanoseconds: 40_000_000)
-
-    let lite = await coord.snapshot(includeWorkers: false)
+    var lite = await coord.snapshot(includeWorkers: false)
+    for _ in 0..<200 {
+        lite = await coord.snapshot(includeWorkers: false)
+        if lite.totalAccepted == 8 { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    #expect(lite.totalAccepted == 8)
     #expect(lite.allWorkers.isEmpty)
     #expect(lite.totalConfiguredRoutes == 8)
 

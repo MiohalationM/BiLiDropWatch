@@ -1,5 +1,36 @@
 import Foundation
 
+/// Insertion-ordered JSON object preserving key order from parsed JS/JSON literals while offering O(1) lookup.
+public struct OrderedJSONObject: Sendable, Equatable {
+    public let keys: [String]
+    public let values: [String: JSONValue]
+
+    public init(entries: [(String, JSONValue)]) {
+        var orderedKeys: [String] = []
+        var map: [String: JSONValue] = [:]
+        orderedKeys.reserveCapacity(entries.count)
+        map.reserveCapacity(entries.count)
+        for (key, value) in entries {
+            if map[key] == nil {
+                orderedKeys.append(key)
+            }
+            map[key] = value
+        }
+        self.keys = orderedKeys
+        self.values = map
+    }
+
+    public var entries: [(key: String, value: JSONValue)] {
+        keys.compactMap { key in
+            values[key].map { (key: key, value: $0) }
+        }
+    }
+
+    public subscript(key: String) -> JSONValue? {
+        values[key]
+    }
+}
+
 /// Sendable JSON/JS-object AST value for parsing Bilibili embedded activity state literals.
 public enum JSONValue: Sendable, Equatable {
     case null
@@ -9,10 +40,49 @@ public enum JSONValue: Sendable, Equatable {
     case string(String)
     case array([JSONValue])
     case object([String: JSONValue])
+    case orderedObject(OrderedJSONObject)
+
+    public static func == (lhs: JSONValue, rhs: JSONValue) -> Bool {
+        switch (lhs, rhs) {
+        case (.null, .null): return true
+        case (.bool(let a), .bool(let b)): return a == b
+        case (.int(let a), .int(let b)): return a == b
+        case (.double(let a), .double(let b)): return a == b
+        case (.string(let a), .string(let b)): return a == b
+        case (.array(let a), .array(let b)): return a == b
+        case (.object(let a), .object(let b)): return a == b
+        case (.orderedObject(let a), .orderedObject(let b)): return a.values == b.values
+        case (.object(let a), .orderedObject(let b)): return a == b.values
+        case (.orderedObject(let a), .object(let b)): return a.values == b
+        default: return false
+        }
+    }
 
     public var objectValue: [String: JSONValue]? {
-        if case .object(let map) = self { return map }
-        return nil
+        switch self {
+        case .object(let map): return map
+        case .orderedObject(let ordered): return ordered.values
+        default: return nil
+        }
+    }
+
+    /// Key-value entries in deterministic order: preserves source insertion order for parsed JS objects,
+    /// and sorts keys lexicographically for unordered `.object` dictionaries.
+    public var orderedObjectEntries: [(key: String, value: JSONValue)]? {
+        switch self {
+        case .orderedObject(let ordered):
+            return ordered.entries
+        case .object(let map):
+            return map.keys.sorted().compactMap { key in
+                map[key].map { (key: key, value: $0) }
+            }
+        default:
+            return nil
+        }
+    }
+
+    public var orderedObjectValues: [JSONValue]? {
+        orderedObjectEntries?.map(\.value)
     }
 
     public var arrayValue: [JSONValue]? {
@@ -20,13 +90,27 @@ public enum JSONValue: Sendable, Equatable {
         return nil
     }
 
+    private static func safeInt64(from value: Double) -> Int64? {
+        guard value.isFinite,
+              value >= Double(Int64.min),
+              value < Double(Int64.max) else {
+            return nil
+        }
+        return Int64(value)
+    }
+
+    private static func safeInt(from value: Double) -> Int? {
+        guard let i64 = safeInt64(from: value) else { return nil }
+        return Int(exactly: i64)
+    }
+
     public var stringValue: String? {
         switch self {
         case .string(let value): return value
         case .int(let value): return String(value)
         case .double(let value):
-            if value.isFinite, value == Double(Int64(value)) {
-                return String(Int64(value))
+            if let i64 = Self.safeInt64(from: value), value == Double(i64) {
+                return String(i64)
             }
             return String(value)
         default: return nil
@@ -43,11 +127,11 @@ public enum JSONValue: Sendable, Equatable {
     public var intValue: Int? {
         switch self {
         case .int(let value): return Int(exactly: value)
-        case .double(let value): return Int(value)
+        case .double(let value): return Self.safeInt(from: value)
         case .string(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let value = Int(trimmed) { return value }
-            if let dbl = Double(trimmed), dbl.isFinite { return Int(dbl) }
+            if let dbl = Double(trimmed) { return Self.safeInt(from: dbl) }
             return nil
         case .bool(let flag): return flag ? 1 : 0
         default: return nil
@@ -57,11 +141,11 @@ public enum JSONValue: Sendable, Equatable {
     public var int64Value: Int64? {
         switch self {
         case .int(let value): return value
-        case .double(let value): return Int64(value)
+        case .double(let value): return Self.safeInt64(from: value)
         case .string(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let value = Int64(trimmed) { return value }
-            if let dbl = Double(trimmed), dbl.isFinite { return Int64(dbl) }
+            if let dbl = Double(trimmed) { return Self.safeInt64(from: dbl) }
             return nil
         case .bool(let flag): return flag ? 1 : 0
         default: return nil
@@ -177,7 +261,7 @@ public enum JSObjectParser: Sendable {
                 let raw = String(html[braceStart..<objectEnd])
                 searchStart = objectEnd
                 guard seenRaw.insert(raw).inserted else { continue }
-                if let parsed = parse(raw), case .object = parsed {
+                if let parsed = parse(raw), parsed.objectValue != nil {
                     results.append(parsed)
                 }
             }
@@ -277,7 +361,16 @@ public enum JSObjectParser: Sendable {
                     }
                 }
                 return nil
-            case "+", "-", "0"..."9", ".":
+            case "+", "-":
+                let saved = pos
+                pos += 1
+                skipWhitespaceAndComments()
+                if let ident = parseIdentifier(), ident == "Infinity" || ident == "NaN" {
+                    return .null
+                }
+                pos = saved
+                return parseNumber()
+            case "0"..."9", ".":
                 return parseNumber()
             default:
                 if let ident = parseIdentifier() {
@@ -301,13 +394,13 @@ public enum JSObjectParser: Sendable {
         mutating func parseObject() -> JSONValue? {
             guard pos < chars.count, chars[pos] == "{" else { return nil }
             pos += 1
-            var map: [String: JSONValue] = [:]
+            var entries: [(String, JSONValue)] = []
             while true {
                 skipWhitespaceAndComments()
                 guard pos < chars.count else { return nil }
                 if chars[pos] == "}" {
                     pos += 1
-                    return .object(map)
+                    return .orderedObject(OrderedJSONObject(entries: entries))
                 }
                 let key: String
                 if chars[pos] == "\"" || chars[pos] == "'" {
@@ -324,7 +417,7 @@ public enum JSObjectParser: Sendable {
                 guard pos < chars.count, chars[pos] == ":" else { return nil }
                 pos += 1
                 guard let value = parseValue() else { return nil }
-                map[key] = value
+                entries.append((key, value))
                 skipWhitespaceAndComments()
                 if pos < chars.count && chars[pos] == "," {
                     pos += 1
@@ -332,7 +425,7 @@ public enum JSObjectParser: Sendable {
                 }
                 if pos < chars.count && chars[pos] == "}" {
                     pos += 1
-                    return .object(map)
+                    return .orderedObject(OrderedJSONObject(entries: entries))
                 }
                 return nil
             }
@@ -387,11 +480,31 @@ public enum JSObjectParser: Sendable {
                     case "r": result.append("\r")
                     case "t": result.append("\t")
                     case "u":
-                        if let scalar = parseHexScalar(digits: 4) {
-                            result.unicodeScalars.append(scalar)
+                        if let code = parseHexCodeUnit(digits: 4) {
+                            if (0xD800...0xDBFF).contains(code) {
+                                let savedPos = pos
+                                if pos + 6 <= chars.count, chars[pos] == "\\", chars[pos + 1] == "u" {
+                                    pos += 2
+                                    if let low = parseHexCodeUnit(digits: 4), (0xDC00...0xDFFF).contains(low) {
+                                        let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                                        if let scalar = UnicodeScalar(combined) {
+                                            result.unicodeScalars.append(scalar)
+                                        }
+                                    } else {
+                                        pos = savedPos
+                                        result.unicodeScalars.append(UnicodeScalar(0xFFFD)!)
+                                    }
+                                } else {
+                                    result.unicodeScalars.append(UnicodeScalar(0xFFFD)!)
+                                }
+                            } else if (0xDC00...0xDFFF).contains(code) {
+                                result.unicodeScalars.append(UnicodeScalar(0xFFFD)!)
+                            } else if let scalar = UnicodeScalar(code) {
+                                result.unicodeScalars.append(scalar)
+                            }
                         }
                     case "x":
-                        if let scalar = parseHexScalar(digits: 2) {
+                        if let code = parseHexCodeUnit(digits: 2), let scalar = UnicodeScalar(code) {
                             result.unicodeScalars.append(scalar)
                         }
                     default:
@@ -404,17 +517,21 @@ public enum JSObjectParser: Sendable {
             return nil
         }
 
-        mutating func parseHexScalar(digits: Int) -> UnicodeScalar? {
+        mutating func parseHexCodeUnit(digits: Int) -> UInt32? {
             guard pos + digits <= chars.count else { return nil }
             var hex = ""
+            hex.reserveCapacity(digits)
             for i in 0..<digits {
-                hex.unicodeScalars.append(chars[pos + i])
+                let c = chars[pos + i]
+                let isHex = (c >= "0" && c <= "9") || (c >= "a" && c <= "f") || (c >= "A" && c <= "F")
+                guard isHex else { return nil }
+                hex.unicodeScalars.append(c)
             }
-            guard let code = UInt32(hex, radix: 16), let scalar = UnicodeScalar(code) else {
+            guard let code = UInt32(hex, radix: 16) else {
                 return nil
             }
             pos += digits
-            return scalar
+            return code
         }
 
         mutating func parseNumber() -> JSONValue? {

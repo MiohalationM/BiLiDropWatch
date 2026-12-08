@@ -200,7 +200,17 @@ public enum BilibiliSigning: Sendable {
         }
         guard let url = URL(string: text),
               url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else {
+              url.user == nil,
+              url.password == nil,
+              let rawHost = url.host?.lowercased() else {
+            return nil
+        }
+        // Strip at most ONE trailing FQDN dot; reject leading dots, multiple trailing dots, and empty labels ("..").
+        let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+        guard !host.isEmpty,
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              !host.contains("..") else {
             return nil
         }
         let allowed = host == "hdslb.com"
@@ -209,6 +219,29 @@ public enum BilibiliSigning: Sendable {
             || host.hasSuffix(".bilibili.com")
         return allowed ? url : nil
     }
+
+    /// Redact sensitive Bilibili session/CSRF tokens and `Cookie:` headers from error messages or response snippets.
+    public static func redactSecrets(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var output = text
+        for (regex, template) in secretRedactionRules {
+            let range = NSRange(output.startIndex..., in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+        }
+        return output
+    }
+
+    private static let secretRedactionRules: [(NSRegularExpression, String)] = {
+        let specs: [(String, String)] = [
+            (#"(?i)(\bcookie\s*:\s*)([^\r\n]+)"#, "$1[REDACTED]"),
+            (#"(?i)(\b(?:SESSDATA|bili_jct|csrf_token|csrf|ac_time_value)\s*(?:=|%3[dD])\s*)([^&\s;,"'\}\]]+)"#, "$1[REDACTED]"),
+            (#"(?i)(["']?\b(?:SESSDATA|bili_jct|csrf_token|csrf|ac_time_value)\b["']?\s*:\s*)(?:"[^"]*"|'[^']*'|[^,\s\}\]]+)"#, "$1\"[REDACTED]\""),
+        ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
+        }
+    }()
 
     /// Return a privacy-safe identity for deduplicating aliases of the same Bilibili account.
     public static func accountIdentity(cookie: String) -> String {

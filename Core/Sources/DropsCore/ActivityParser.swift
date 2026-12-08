@@ -3,11 +3,12 @@ import Foundation
 /// Flattened, normalized activity or checkpoint task node matching Bilibili's task & drops schema.
 public struct ActivityTaskNode: Sendable, Equatable, Identifiable {
     public let id: String
+    /// Explicit task ID parsed from Bilibili JSON (`task_id`/`taskId`/`id`), or `nil` when synthesized (e.g. generic user task without an ID).
+    public let rawTaskID: String?
     public let parentTaskID: String?
     public var taskName: String
     public var taskDescription: String
     public var awardName: String
-    public var awardSID: String
     public var awardImageURL: URL?
     public var current: Double?
     public var target: Double?
@@ -28,7 +29,6 @@ public struct ActivityTaskNode: Sendable, Equatable, Identifiable {
         taskName: String = "",
         taskDescription: String = "",
         awardName: String = "",
-        awardSID: String = "",
         awardImageURL: URL? = nil,
         current: Double? = nil,
         target: Double? = nil,
@@ -42,12 +42,56 @@ public struct ActivityTaskNode: Sendable, Equatable, Identifiable {
         rawReceived: Bool? = nil,
         rawUnclaimable: Bool? = nil
     ) {
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.init(
+            id: id,
+            parentTaskID: parentTaskID,
+            taskName: taskName,
+            taskDescription: taskDescription,
+            awardName: awardName,
+            awardImageURL: awardImageURL,
+            current: current,
+            target: target,
+            taskStatus: taskStatus,
+            groupLabel: groupLabel,
+            groupIndex: groupIndex,
+            activeStart: activeStart,
+            activeEnd: activeEnd,
+            isActivityTask: isActivityTask,
+            rawClaimable: rawClaimable,
+            rawReceived: rawReceived,
+            rawUnclaimable: rawUnclaimable,
+            rawTaskID: trimmedID.isEmpty ? nil : id
+        )
+    }
+
+    public init(
+        id: String,
+        parentTaskID: String? = nil,
+        taskName: String = "",
+        taskDescription: String = "",
+        awardName: String = "",
+        awardImageURL: URL? = nil,
+        current: Double? = nil,
+        target: Double? = nil,
+        taskStatus: Int? = nil,
+        groupLabel: String = "",
+        groupIndex: Int? = nil,
+        activeStart: TimeInterval? = nil,
+        activeEnd: TimeInterval? = nil,
+        isActivityTask: Bool = true,
+        rawClaimable: Bool? = nil,
+        rawReceived: Bool? = nil,
+        rawUnclaimable: Bool? = nil,
+        rawTaskID: String?
+    ) {
         self.id = id
+        let trimmedRaw = rawTaskID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.rawTaskID = (trimmedRaw?.isEmpty == false) ? trimmedRaw : nil
         self.parentTaskID = parentTaskID
         self.taskName = taskName
         self.taskDescription = taskDescription
         self.awardName = awardName
-        self.awardSID = awardSID
         self.awardImageURL = awardImageURL
         self.current = current
         self.target = target
@@ -115,16 +159,6 @@ public struct ActivityTaskNode: Sendable, Equatable, Identifiable {
         let base = taskName.isEmpty ? id : taskName
         let parts = [groupLabel, base, awardName].filter { !$0.isEmpty }
         return parts.isEmpty ? base : parts.joined(separator: "｜")
-    }
-
-    public var shortTitle: String {
-        if !awardName.isEmpty && !taskName.isEmpty && awardName != taskName {
-            return "\(taskName) · \(awardName)"
-        }
-        if !awardName.isEmpty { return awardName }
-        if !taskName.isEmpty { return taskName }
-        if let target, target > 0 { return "\(ActivityParser.formatMinutes(target)) 分钟奖励" }
-        return id
     }
 }
 
@@ -368,7 +402,8 @@ public enum ActivityParser: Sendable {
         var results: [ActivityTaskNode] = []
         var seen = Set<String>()
         for (index, node) in rawNodes.enumerated() {
-            let id = nonEmpty(node["task_id"] ?? node["taskId"] ?? node["taskid"] ?? node["id"]) ?? "generic-\(index)"
+            let explicitID = nonEmpty(node["task_id"] ?? node["taskId"] ?? node["taskid"] ?? node["id"])
+            let id = explicitID ?? "generic-\(index)"
             guard seen.insert(id).inserted else { continue }
             let name = nonEmpty(node["task_name"] ?? node["taskName"] ?? node["name"] ?? node["title"]) ?? "直播任务"
             let (cur, tgt) = extractProgressValues(node)
@@ -399,7 +434,8 @@ public enum ActivityParser: Sendable {
                 isActivityTask: false,
                 rawClaimable: canReceive,
                 rawReceived: received,
-                rawUnclaimable: unclaimable
+                rawUnclaimable: unclaimable,
+                rawTaskID: explicitID
             ))
         }
         return results
@@ -500,9 +536,11 @@ public enum ActivityParser: Sendable {
         }
 
         // Priority 1: Active period [activeStart, activeEnd) containing `nowTimestamp`
+        let sortedGroupKeys = grouped.keys.sorted()
         var chosenKey: GroupKey?
         var activeMatches: [(TimeInterval, GroupKey)] = []
-        for (key, groupNodes) in grouped {
+        for key in sortedGroupKeys {
+            guard let groupNodes = grouped[key] else { continue }
             for node in groupNodes {
                 if let start = node.activeStart, let end = node.activeEnd,
                    start <= nowTimestamp && nowTimestamp < end {
@@ -511,7 +549,10 @@ public enum ActivityParser: Sendable {
                 }
             }
         }
-        if let latest = activeMatches.max(by: { $0.0 < $1.0 }) {
+        if let latest = activeMatches.max(by: { lhs, rhs in
+            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+            return lhs.1 > rhs.1
+        }) {
             chosenKey = latest.1
         }
 
@@ -519,7 +560,8 @@ public enum ActivityParser: Sendable {
         if chosenKey == nil {
             var past: [(TimeInterval, GroupKey)] = []
             var future: [(TimeInterval, GroupKey)] = []
-            for (key, groupNodes) in grouped {
+            for key in sortedGroupKeys {
+                guard let groupNodes = grouped[key] else { continue }
                 let periods = groupNodes.compactMap { node -> (TimeInterval, TimeInterval)? in
                     guard let s = node.activeStart, let e = node.activeEnd else { return nil }
                     return (s, e)
@@ -533,9 +575,15 @@ public enum ActivityParser: Sendable {
                     future.append((minStart, key))
                 }
             }
-            if let nearestPast = past.max(by: { $0.0 < $1.0 }) {
+            if let nearestPast = past.max(by: { lhs, rhs in
+                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+                return lhs.1 < rhs.1
+            }) {
                 chosenKey = nearestPast.1
-            } else if let nearestFuture = future.min(by: { $0.0 < $1.0 }) {
+            } else if let nearestFuture = future.min(by: { lhs, rhs in
+                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+                return lhs.1 < rhs.1
+            }) {
                 chosenKey = nearestFuture.1
             }
         }
@@ -702,7 +750,7 @@ public enum ActivityParser: Sendable {
 
     /// Parse `"有效统计时间：2026年12月2日 10:00 - 2026年12月3日 00:00"` in UTC+8.
     public static func parseActivityPeriod(_ text: String) -> (start: TimeInterval, end: TimeInterval)? {
-        let pattern = #"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2})\s*[:：]\s*(\d{2})\s*[-~—–至]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2})\s*[:：]\s*(\d{2})"#
+        let pattern = #"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2})\s*[:：]\s*(\d{2})\s*[-~～—–至]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2})\s*[:：]\s*(\d{2})"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               match.numberOfRanges == 11 else { return nil }
@@ -724,8 +772,14 @@ public enum ActivityParser: Sendable {
     }
 
     public static func formatMinutes(_ value: Double) -> String {
-        if value.isFinite, value == Double(Int(value)) {
-            return String(Int(value))
+        guard value.isFinite else {
+            return String(value)
+        }
+        if value >= Double(Int64.min), value < Double(Int64.max) {
+            let intVal = Int64(value)
+            if value == Double(intVal) {
+                return String(intVal)
+            }
         }
         let text = String(format: "%.1f", value)
         return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
@@ -771,22 +825,35 @@ public enum ActivityParser: Sendable {
               let dayDistance = calendar.dateComponents([.day], from: period.start, to: period.end).day,
               (1...365).contains(dayDistance) else { return [:] }
 
+        let dayLabelPattern = #"^DAY\s*(\d+)(?:\s*[-~～—–至]\s*(?:DAY\s*)?(\d+))?$"#
+        guard let dayLabelRegex = try? NSRegularExpression(pattern: dayLabelPattern) else { return [:] }
+
         var covered: Set<Int> = []
         var windows: [String: (start: TimeInterval, end: TimeInterval)] = [:]
         let dayCount = dayDistance + 1
         for label in labels {
             let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            guard normalized.hasPrefix("DAY") else { return [:] }
-            let bounds = normalized.dropFirst(3).split(separator: "-", omittingEmptySubsequences: false)
-            guard (1...2).contains(bounds.count), let first = bounds.first.flatMap({ Int($0) }),
-                  let last = bounds.last.flatMap({ Int($0) }), first > 0, first <= last, last <= dayCount,
+            guard let match = dayLabelRegex.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)),
+                  let firstRange = Range(match.range(at: 1), in: normalized),
+                  let first = Int(normalized[firstRange]) else {
+                continue
+            }
+            let last: Int
+            if match.range(at: 2).location != NSNotFound,
+               let secondRange = Range(match.range(at: 2), in: normalized),
+               let parsedSecond = Int(normalized[secondRange]) {
+                last = parsedSecond
+            } else {
+                last = first
+            }
+            guard first > 0, first <= last, last <= dayCount,
                   covered.isDisjoint(with: first...last),
                   let start = calendar.date(byAdding: .day, value: first - 1, to: period.start),
                   let end = calendar.date(byAdding: .day, value: last, to: period.start) else { return [:] }
             covered.formUnion(first...last)
             windows[label] = (start.timeIntervalSince1970, end.timeIntervalSince1970)
         }
-        return covered.count == dayCount ? windows : [:]
+        return (!windows.isEmpty && covered.count == dayCount) ? windows : [:]
     }
 
     private struct RawTaskGroup {
@@ -806,11 +873,10 @@ public enum ActivityParser: Sendable {
         }
 
         func visit(_ value: JSONValue, panelLabel: String, panelPeriod: (TimeInterval, TimeInterval)?) {
-            switch value {
-            case .array(let list):
+            if let list = value.arrayValue {
                 for child in list { visit(child, panelLabel: panelLabel, panelPeriod: panelPeriod) }
-            case .object(let dict):
-                let name = dict["name"]?.stringValue
+            } else if let entries = value.orderedObjectEntries {
+                let name = value["name"]?.stringValue
                 var nextLabel = panelLabel
                 var nextPeriod = panelPeriod
                 if name == "EvaTabs.Panel" {
@@ -818,7 +884,7 @@ public enum ActivityParser: Sendable {
                     if !lbl.isEmpty { nextLabel = lbl }
                     if let p = activityPeriodFromPanel(value) { nextPeriod = p }
                 }
-                if name == "EraTasklistPc", let props = dict["props"], isTaskGroup(props) {
+                if name == "EraTasklistPc", let props = value["props"], isTaskGroup(props) {
                     groups.append(RawTaskGroup(
                         props: props,
                         panelLabel: nextLabel,
@@ -827,11 +893,9 @@ public enum ActivityParser: Sendable {
                     ))
                     return
                 }
-                for child in dict.values {
+                for (_, child) in entries {
                     visit(child, panelLabel: nextLabel, panelPeriod: nextPeriod)
                 }
-            default:
-                break
             }
         }
 
@@ -851,23 +915,20 @@ public enum ActivityParser: Sendable {
             let node = stack.removeLast()
             let currentIsRoot = isRoot
             isRoot = false
-            switch node {
-            case .array(let list):
+            if let list = node.arrayValue {
                 stack.append(contentsOf: list.reversed())
-            case .object(let dict):
-                if !currentIsRoot && dict["name"]?.stringValue == "EvaTabs.Panel" {
+            } else if let entries = node.orderedObjectEntries {
+                if !currentIsRoot && node["name"]?.stringValue == "EvaTabs.Panel" {
                     continue
                 }
-                if dict["name"]?.stringValue == "EvaText" {
-                    let content = dict["props"]?["content"]?.stringValue ?? ""
+                if node["name"]?.stringValue == "EvaText" {
+                    let content = node["props"]?["content"]?.stringValue ?? ""
                     if content.contains("有效统计时间"), let period = parseActivityPeriod(content) {
                         return period
                     }
                     continue
                 }
-                stack.append(contentsOf: dict.values.reversed())
-            default:
-                break
+                stack.append(contentsOf: entries.map(\.value).reversed())
             }
         }
         return nil
@@ -884,17 +945,16 @@ public enum ActivityParser: Sendable {
             }
         }
         func walk(_ val: JSONValue) {
-            switch val {
-            case .array(let list):
+            if let list = val.arrayValue {
                 list.forEach(walk)
-            case .object(let dict):
-                if dict["name"]?.stringValue == "EvaTabs.Panel" {
+            } else if let entries = val.orderedObjectEntries {
+                if val["name"]?.stringValue == "EvaTabs.Panel" {
                     let lbl = tabPanelLabel(val)
                     if !lbl.isEmpty && seen.insert(lbl).inserted { labels.append(lbl) }
                 }
-                dict.values.forEach(walk)
-            default:
-                break
+                for (_, child) in entries {
+                    walk(child)
+                }
             }
         }
         walk(state)
@@ -983,7 +1043,6 @@ public enum ActivityParser: Sendable {
                 cp["awardname"] ?? cp["award_name"] ?? rewardInfo?["award_name"]
                     ?? task["awardName"] ?? task["award_name"]
             ) ?? ""
-            let awardSID = nonEmpty(cp["awardsid"] ?? cp["award_sid"]) ?? ""
             let awardImg = extractAwardImageURL(from: cp)
                 ?? rewardInfo.flatMap { extractAwardImageURL(from: $0) }
                 ?? extractAwardImageURL(from: task)
@@ -995,7 +1054,6 @@ public enum ActivityParser: Sendable {
                 taskName: taskName,
                 taskDescription: parentDescription,
                 awardName: awardName,
-                awardSID: awardSID,
                 awardImageURL: awardImg,
                 current: currentVal,
                 target: targetVal,
@@ -1075,14 +1133,15 @@ public enum ActivityParser: Sendable {
         var ids: [String] = []
         var seen = Set<String>()
         func walk(_ v: JSONValue) {
-            switch v {
-            case .array(let list): list.forEach(walk)
-            case .object(let dict):
-                if let id = nonEmpty(dict["taskId"] ?? dict["task_id"]), seen.insert(id).inserted {
+            if let list = v.arrayValue {
+                list.forEach(walk)
+            } else if let entries = v.orderedObjectEntries {
+                if let id = nonEmpty(v["taskId"] ?? v["task_id"]), seen.insert(id).inserted {
                     ids.append(id)
                 }
-                dict.values.forEach(walk)
-            default: break
+                for (_, child) in entries {
+                    walk(child)
+                }
             }
         }
         walk(value)
@@ -1090,11 +1149,10 @@ public enum ActivityParser: Sendable {
     }
 
     private static func collectTaskishDicts(_ value: JSONValue, into result: inout [JSONValue]) {
-        switch value {
-        case .array(let list):
+        if let list = value.arrayValue {
             for item in list { collectTaskishDicts(item, into: &result) }
-        case .object(let dict):
-            let keys = Set(dict.keys)
+        } else if let entries = value.orderedObjectEntries {
+            let keys = Set(entries.map(\.key))
             let markers: Set<String> = [
                 "task_id", "taskId", "taskid", "id", "task_name", "name", "title",
                 "status", "state", "task_status", "receive_status", "can_receive", "is_receive",
@@ -1102,14 +1160,12 @@ public enum ActivityParser: Sendable {
             ]
             let isTaskish = !keys.isDisjoint(with: markers)
             if isTaskish { result.append(value) }
-            for (k, child) in dict {
+            for (k, child) in entries {
                 if isTaskish && ["check_points", "checkpoints", "indicators", "list"].contains(k) {
                     continue
                 }
                 collectTaskishDicts(child, into: &result)
             }
-        default:
-            break
         }
     }
 
@@ -1171,7 +1227,8 @@ public enum ActivityParser: Sendable {
         let lg = lhs.groupIndex ?? 999
         let rg = rhs.groupIndex ?? 999
         if lg != rg { return lg < rg }
-        return lhs.displayName < rhs.displayName
+        if lhs.displayName != rhs.displayName { return lhs.displayName < rhs.displayName }
+        return lhs.id < rhs.id
     }
 
     private static func sortPredicate(_ lhs: ActivityTaskNode, _ rhs: ActivityTaskNode) -> Bool {
@@ -1181,7 +1238,8 @@ public enum ActivityParser: Sendable {
         let lt = lhs.target ?? 999_999
         let rt = rhs.target ?? 999_999
         if lt != rt { return lt < rt }
-        return lhs.displayName < rhs.displayName
+        if lhs.displayName != rhs.displayName { return lhs.displayName < rhs.displayName }
+        return lhs.id < rhs.id
     }
 
     private static func extractAwardImageURL(from node: JSONValue) -> URL? {

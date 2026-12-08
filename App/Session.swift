@@ -1,5 +1,6 @@
 import AppKit
 import DropsCore
+import LocalAuthentication
 import Security
 import SwiftUI
 import WebKit
@@ -13,34 +14,115 @@ struct SessionCookie: Codable, Sendable {
     let secure: Bool
     let httpOnly: Bool?
 
+    private static let canonicalCookieNames: [String: String] = [
+        "sessdata": "SESSDATA",
+        "bili_jct": "bili_jct",
+        "dedeuserid": "DedeUserID",
+        "dedeuserid__ckmd5": "DedeUserID__ckMd5",
+        "live_buvid": "LIVE_BUVID",
+        "buvid3": "buvid3",
+        "buvid4": "buvid4",
+        "b_nut": "b_nut",
+        "sid": "sid"
+    ]
+
+    private static let sensitiveHTTPOnlyCookieNames: Set<String> = [
+        "sessdata",
+        "ac_time_value",
+        "refresh_token"
+    ]
+
+    private static func isSensitiveHTTPOnlyCookie(_ name: String) -> Bool {
+        sensitiveHTTPOnlyCookieNames.contains(name.lowercased())
+    }
+
+    private static func canonicalName(for name: String) -> String {
+        canonicalCookieNames[name.lowercased()] ?? name
+    }
+
+    private static func isValidCookieName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            scalar.value > 0x20 && scalar.value < 0x7F && scalar != ";" && scalar != "="
+        }
+    }
+
+    private static func isValidCookieValue(_ value: String) -> Bool {
+        value.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x20 && scalar.value != 0x7F && scalar != ";"
+        }
+    }
+
+    static func normalizedCookieDomain(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        return lower.hasPrefix(".") ? String(lower.dropFirst()) : lower
+    }
+
+    private static func normalizedHostName(_ raw: String) -> String? {
+        let lower = raw.lowercased()
+        let trimmed = lower.hasSuffix(".") ? String(lower.dropLast()) : lower
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("."),
+              !trimmed.hasSuffix("."),
+              !trimmed.contains("..") else {
+            return nil
+        }
+        return trimmed
+    }
+
     init(_ cookie: HTTPCookie) {
-        name = cookie.name
+        name = Self.canonicalName(for: cookie.name)
         value = cookie.value
         domain = cookie.domain
         path = cookie.path
         expiry = cookie.expiresDate
         secure = cookie.isSecure
-        httpOnly = cookie.isHTTPOnly
+        httpOnly = cookie.isHTTPOnly || Self.isSensitiveHTTPOnlyCookie(cookie.name)
     }
 
     static func from(_ cookies: [HTTPCookie]) -> [Self] {
-        cookies.filter { Bilibili.isBilibiliHost($0.domain) }.map(Self.init)
+        cookies
+            .filter {
+                Bilibili.isBilibiliHost(normalizedCookieDomain($0.domain))
+                    && isValidCookieName($0.name)
+                    && isValidCookieValue($0.value)
+            }
+            .map(Self.init)
     }
 
     var httpCookie: HTTPCookie? {
+        guard Self.isValidCookieName(name), Self.isValidCookieValue(value) else { return nil }
         var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: domain, .path: path]
         if secure { properties[.secure] = "TRUE" }
         if let expiry { properties[.expires] = expiry }
-        if httpOnly == true {
+        if httpOnly ?? Self.isSensitiveHTTPOnlyCookie(name) {
             properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
         }
         return HTTPCookie(properties: properties)
     }
 
     static func fromRawHeader(_ rawHeader: String) -> [Self] {
-        BilibiliSigning.parseCookieHeader(rawHeader).map { name, value in
-            SessionCookie(name: name, value: value, domain: ".bilibili.com", path: "/", expiry: nil, secure: true, httpOnly: nil)
+        var order: [String] = []
+        var byLowerName: [String: SessionCookie] = [:]
+        for (rawName, rawValue) in BilibiliSigning.parseCookieHeader(rawHeader) {
+            guard isValidCookieName(rawName), isValidCookieValue(rawValue) else { continue }
+            let lower = rawName.lowercased()
+            let normalizedName = canonicalName(for: rawName)
+            let isSensitive = isSensitiveHTTPOnlyCookie(normalizedName)
+            if byLowerName[lower] == nil {
+                order.append(lower)
+            }
+            byLowerName[lower] = SessionCookie(
+                name: normalizedName,
+                value: rawValue,
+                domain: ".bilibili.com",
+                path: "/",
+                expiry: nil,
+                secure: true,
+                httpOnly: isSensitive ? true : nil
+            )
         }
+        return order.compactMap { byLowerName[$0] }
     }
 
     private init(name: String, value: String, domain: String, path: String, expiry: Date?, secure: Bool, httpOnly: Bool?) {
@@ -54,14 +136,29 @@ struct SessionCookie: Codable, Sendable {
     }
 
     static func header(_ cookies: [Self], host: String = "api.bilibili.com") -> String {
-        var names = Set<String>()
-        return cookies.sorted { $0.domain.count > $1.domain.count }.filter { cookie in
-            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            let hostMatches = host == domain || (Bilibili.isBilibiliHost(domain) && host.hasSuffix("." + domain))
-            return hostMatches &&
-                cookie.path == "/" && cookie.expiry.map { $0 > Date() } != false &&
-                names.insert(cookie.name).inserted
-        }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        guard let normalizedHost = normalizedHostName(host) else { return "" }
+        let now = Date()
+        var seenNames = Set<String>()
+        return cookies
+            .sorted { normalizedCookieDomain($0.domain).count > normalizedCookieDomain($1.domain).count }
+            .compactMap { cookie -> String? in
+                guard isValidCookieName(cookie.name), isValidCookieValue(cookie.value) else { return nil }
+                guard let domain = normalizedHostName(normalizedCookieDomain(cookie.domain)),
+                      Bilibili.isBilibiliHost(domain) else {
+                    return nil
+                }
+                let hostMatches = normalizedHost == domain || normalizedHost.hasSuffix("." + domain)
+                guard hostMatches,
+                      cookie.path == "/",
+                      cookie.expiry.map({ $0 > now }) != false else {
+                    return nil
+                }
+                let lowerName = cookie.name.lowercased()
+                guard seenNames.insert(lowerName).inserted else { return nil }
+                let outputName = canonicalName(for: cookie.name)
+                return "\(outputName)=\(cookie.value)"
+            }
+            .joined(separator: "; ")
     }
 }
 
@@ -69,26 +166,42 @@ actor CredentialStore {
     static let shared = CredentialStore()
     private var cache: [Int64: [SessionCookie]] = [:]
 
-    init() {
-        // The original app used the legacy login keychain, which can otherwise ask
-        // to change its access list when the app identity changes.
-        SecKeychainSetUserInteractionAllowed(false)
+    private func nonInteractiveContext() -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return context
     }
 
     private func query(_ uid: Int64) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "io.github.miohalationm.bilidropwatch.session",
-            kSecAttrAccount as String: String(uid)
+            kSecAttrAccount as String: String(uid),
+            kSecUseAuthenticationContext as String: nonInteractiveContext()
         ]
     }
 
+    private func addAttributes(_ data: Data, for uid: Int64) -> [String: Any] {
+        var attributes = query(uid)
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        attributes[kSecAttrSynchronizable as String] = kCFBooleanFalse as CFBoolean
+        return attributes
+    }
+
     func save(_ cookies: [SessionCookie], for uid: Int64) throws {
-        let values = [kSecValueData as String: try JSONEncoder().encode(cookies)]
-        let selector = query(uid)
-        var status = SecItemUpdate(selector as CFDictionary, values as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(selector.merging(values) { _, new in new } as CFDictionary, nil)
+        let data = try JSONEncoder().encode(cookies)
+        let values: [String: Any] = [kSecValueData as String: data]
+        var status = SecItemUpdate(query(uid) as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound || status == errSecInteractionNotAllowed || status == errSecAuthFailed {
+            if status != errSecItemNotFound {
+                _ = SecItemDelete(query(uid) as CFDictionary)
+            }
+            status = SecItemAdd(addAttributes(data, for: uid) as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                _ = SecItemDelete(query(uid) as CFDictionary)
+                status = SecItemAdd(addAttributes(data, for: uid) as CFDictionary, nil)
+            }
         }
         guard status == errSecSuccess else { throw CredentialError.unavailable }
         cache[uid] = cookies
@@ -107,8 +220,15 @@ actor CredentialStore {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(selector as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
+        if status == errSecInteractionNotAllowed || status == errSecAuthFailed || status == errSecDecode {
+            throw CredentialError.signInAgain
+        }
         guard status == errSecSuccess, let data = result as? Data else { throw CredentialError.unavailable }
-        return try JSONDecoder().decode([SessionCookie].self, from: data)
+        do {
+            return try JSONDecoder().decode([SessionCookie].self, from: data)
+        } catch {
+            throw CredentialError.signInAgain
+        }
     }
 
     func remove(_ uid: Int64) throws {
@@ -211,10 +331,46 @@ enum CredentialError: LocalizedError {
         if (error as NSError).code != NSURLErrorCancelled { loadFailed = true }
     }
 
+    private static let allowedSubframeDomains: [String] = [
+        "bilibili.com",
+        "bilivideo.com",
+        "bilivideo.cn",
+        "hdslb.com",
+        "biliapi.net",
+        "biliapi.com",
+        "acg.tv",
+        "b23.tv",
+        "geetest.com",
+        "gtimg.com",
+        "gtimg.cn"
+    ]
+
+    static func isAllowedSubframeURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        switch scheme {
+        case "about":
+            let normalized = url.absoluteString.lowercased()
+            return normalized == "about:blank" || normalized == "about:srcdoc"
+        case "blob", "data":
+            return true
+        case "https":
+            guard url.user == nil, url.password == nil, let rawHost = url.host else { return false }
+            let lower = rawHost.lowercased()
+            let host = lower.hasSuffix(".") ? String(lower.dropLast()) : lower
+            guard !host.isEmpty, !host.hasPrefix("."), !host.hasSuffix("."), !host.contains("..") else { return false }
+            return allowedSubframeDomains.contains { domain in
+                host == domain || host.hasSuffix("." + domain)
+            }
+        default:
+            return false
+        }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         if action.targetFrame?.isMainFrame == false {
-            decisionHandler(.allow)
+            let allowed = action.request.url.map(Self.isAllowedSubframeURL) ?? false
+            decisionHandler(allowed ? .allow : .cancel)
             return
         }
         let allowed = action.request.url.flatMap { Bilibili.officialURL($0.absoluteString) } != nil

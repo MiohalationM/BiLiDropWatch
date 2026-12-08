@@ -17,13 +17,13 @@ enum AppMetadata {
     static var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "1.2.1"
+            .nilIfEmpty ?? "1.3.0"
     }
 
     static var currentBuild: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "10"
+            .nilIfEmpty ?? "11"
     }
 
     static var displayVersion: String {
@@ -75,6 +75,44 @@ final class UpdateChecker {
         }
     }
 
+    private final class GitHubRedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
+        private static let allowedHosts: Set<String> = [
+            "api.github.com",
+            "github.com"
+        ]
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let url = request.url,
+                  url.scheme?.lowercased() == "https",
+                  url.user == nil,
+                  url.password == nil,
+                  let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+                  Self.allowedHosts.contains(host) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = 12
+        configuration.timeoutIntervalForResource = 15
+        return URLSession(configuration: configuration, delegate: GitHubRedirectGuard(), delegateQueue: nil)
+    }()
+
     var state: State = .idle
     var lastCheckedAt: Date?
     private var checkTask: Task<Void, Never>?
@@ -87,10 +125,11 @@ final class UpdateChecker {
             guard let self else { return }
             do {
                 var request = URLRequest(url: AppMetadata.latestReleaseAPIURL, timeoutInterval: 12)
+                request.cachePolicy = .reloadIgnoringLocalCacheData
                 request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
                 request.setValue("BiLiDropWatch/\(AppMetadata.currentVersion)", forHTTPHeaderField: "User-Agent")
 
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await Self.session.data(for: request)
                 guard !Task.isCancelled else { return }
                 guard let http = response as? HTTPURLResponse else {
                     state = .failed("无效的服务器响应")
@@ -104,7 +143,11 @@ final class UpdateChecker {
                     return
                 }
                 if http.statusCode == 403 || http.statusCode == 429 {
-                    state = .failed("GitHub API 请求频率受限，请稍后再试或直接前往发布页查看")
+                    state = .failed(Self.rateLimitMessage(for: http))
+                    return
+                }
+                if (300..<400).contains(http.statusCode) {
+                    state = .failed("检查更新失败：已拦截不安全的重定向（HTTP \(http.statusCode)）")
                     return
                 }
                 guard (200..<300).contains(http.statusCode) else {
@@ -113,7 +156,7 @@ final class UpdateChecker {
                 }
 
                 let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
-                if payload.draft == true {
+                if payload.draft == true || payload.prerelease == true {
                     state = .noReleasesPublished
                     return
                 }
@@ -124,7 +167,7 @@ final class UpdateChecker {
                     return
                 }
 
-                let destinationURL = URL(string: payload.htmlURL) ?? AppMetadata.releasesURL
+                let destinationURL = Self.validatedReleaseURL(payload.htmlURL)
                 let release = ReleaseInfo(
                     tagName: payload.tagName,
                     version: remoteVersion,
@@ -141,6 +184,51 @@ final class UpdateChecker {
                 state = .failed("网络连接失败，请检查网络或直接访问 GitHub 发布页")
             }
         }
+    }
+
+    static func validatedReleaseURL(_ raw: String) -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              url.host?.lowercased() == "github.com" else {
+            return AppMetadata.releasesURL
+        }
+        let rawPath = url.path
+        guard !rawPath.split(separator: "/").contains("..") else {
+            return AppMetadata.releasesURL
+        }
+        let requiredPrefix = "/miohalationm/bilidropwatch/releases/"
+        let normalizedPath = url.standardized.path.lowercased()
+        guard normalizedPath.hasPrefix(requiredPrefix),
+              normalizedPath.count > requiredPrefix.count else {
+            return AppMetadata.releasesURL
+        }
+        return url
+    }
+
+    private static func rateLimitMessage(for response: HTTPURLResponse, now: Date = Date()) -> String {
+        if let resetHeader = response.value(forHTTPHeaderField: "X-RateLimit-Reset")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let epoch = TimeInterval(resetHeader) {
+            let resetDate = Date(timeIntervalSince1970: epoch)
+            let remaining = resetDate.timeIntervalSince(now)
+            if remaining > 0 && remaining <= 24 * 3600 {
+                let minutes = max(1, Int(ceil(remaining / 60)))
+                let timeText = resetDate.formatted(date: .omitted, time: .shortened)
+                return "GitHub API 请求频率受限，预计 \(timeText)（约 \(minutes) 分钟后）恢复，也可直接前往发布页查看"
+            }
+        }
+        if let retryHeader = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let seconds = TimeInterval(retryHeader),
+           seconds > 0 && seconds <= 24 * 3600 {
+            let minutes = max(1, Int(ceil(seconds / 60)))
+            return "GitHub API 请求频率受限，请约 \(minutes) 分钟后再试或直接前往发布页查看"
+        }
+        return "GitHub API 请求频率受限，请稍后再试或直接前往发布页查看"
     }
 
     static func normalizedVersion(_ raw: String) -> String {

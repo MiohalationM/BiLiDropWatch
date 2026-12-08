@@ -5,32 +5,43 @@ import SwiftUI
 struct LogsPane: View {
     let model: Workspace
     @State private var filter = "全部"
-    @State private var accountFilter = LogsPane.allAccountsTag
     @State private var alertsOnly = false
     @State private var searchText = ""
+    @State private var copiedRecently = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
 
-    private static let allAccountsTag = "全部账号"
+    private struct AccountFilterOption: Identifiable, Hashable {
+        let id: Int64
+        let label: String
+    }
 
-    private var accountNames: [String] {
-        var seen = Set<String>()
-        var names: [String] = []
-        for name in model.accounts.map(\.displayName) + model.logs.compactMap(\.accountName)
-            where !name.isEmpty && seen.insert(name).inserted {
-            names.append(name)
+    private var accountOptions: [AccountFilterOption] {
+        let currentNamesByID = Dictionary(uniqueKeysWithValues: model.accounts.map { ($0.id, $0.displayName) })
+        var seen = Set<Int64>()
+        var options: [AccountFilterOption] = []
+        for account in model.accounts where seen.insert(account.id).inserted {
+            options.append(AccountFilterOption(id: account.id, label: account.displayName))
         }
-        return names
+        for entry in model.logs {
+            guard let uid = entry.accountID, seen.insert(uid).inserted else { continue }
+            let label = currentNamesByID[uid]
+                ?? (entry.accountName?.isEmpty == false ? entry.accountName! : "UID \(uid)")
+            options.append(AccountFilterOption(id: uid, label: label))
+        }
+        return options
+    }
+
+    private var currentAccountNamesByID: [Int64: String] {
+        Dictionary(uniqueKeysWithValues: model.accounts.map { ($0.id, $0.displayName) })
     }
 
     private var displayed: [LogEntry] {
-        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.logs.filter { entry in
-            (filter == "全部" || entry.category == filter)
-                && (accountFilter == Self.allAccountsTag || entry.accountName == accountFilter)
-                && (!alertsOnly || Self.isAlert(entry))
-                && (keyword.isEmpty
-                    || entry.message.localizedCaseInsensitiveContains(keyword)
-                    || (entry.accountName?.localizedCaseInsensitiveContains(keyword) ?? false))
-        }
+        model.filteredLogs(category: filter, alertsOnly: alertsOnly, searchText: searchText)
+    }
+
+    private var spansMultipleDays: Bool {
+        guard let first = model.logs.first?.date, let last = model.logs.last?.date else { return false }
+        return !Calendar.current.isDate(first, inSameDayAs: last)
     }
 
     private static func isAlert(_ entry: LogEntry) -> Bool {
@@ -42,6 +53,9 @@ struct LogsPane: View {
     }
 
     var body: some View {
+        let rows = displayed
+        let includeDate = spansMultipleDays
+        let accountNamesByID = currentAccountNamesByID
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Picker("分类", selection: $filter) {
@@ -54,13 +68,27 @@ struct LogsPane: View {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    Button("复制") {
-                        let content = displayed.map(Self.exportLine).joined(separator: "\n")
+                    Button {
+                        let content = rows.map { Self.exportLine($0, resolvedName: resolvedAccountName(for: $0, namesByID: accountNamesByID)) }
+                            .joined(separator: "\n")
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(content, forType: .string)
+                        copiedRecently = true
+                        copyFeedbackTask?.cancel()
+                        copyFeedbackTask = Task {
+                            try? await Task.sleep(for: .seconds(1.8))
+                            guard !Task.isCancelled else { return }
+                            copiedRecently = false
+                        }
+                    } label: {
+                        if copiedRecently {
+                            Label("已复制", systemImage: "checkmark")
+                        } else {
+                            Text("复制")
+                        }
                     }
-                    .dashboardActionButton()
-                    .disabled(displayed.isEmpty)
+                    .dashboardActionButton(prominent: false, tint: copiedRecently ? .green : nil)
+                    .disabled(rows.isEmpty)
                     .help("复制当前筛选结果")
 
                     Button("清空") { model.logs.removeAll() }
@@ -74,12 +102,15 @@ struct LogsPane: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 220)
 
-                Picker("账号", selection: $accountFilter) {
-                    Text(Self.allAccountsTag).tag(Self.allAccountsTag)
-                    if !accountNames.isEmpty {
+                Picker("账号", selection: Binding<Int64?>(
+                    get: { model.logAccountFilterID },
+                    set: { model.logAccountFilterID = $0 }
+                )) {
+                    Text("全部账号").tag(Int64?.none)
+                    if !accountOptions.isEmpty {
                         Divider()
-                        ForEach(accountNames, id: \.self) { name in
-                            Text(name).tag(name)
+                        ForEach(accountOptions) { option in
+                            Text(option.label).tag(Optional(option.id))
                         }
                     }
                 }
@@ -101,12 +132,13 @@ struct LogsPane: View {
 
                 Spacer()
 
-                Text("\(displayed.count) 条")
+                Text("\(rows.count) 条")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
-            if displayed.isEmpty {
+            if rows.isEmpty {
                 ContentUnavailableView(
                     model.logs.isEmpty ? "暂无日志" : "当前筛选下暂无日志",
                     systemImage: alertsOnly ? "checkmark.shield" : "list.bullet.rectangle"
@@ -114,8 +146,12 @@ struct LogsPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .bentoCard(cornerRadius: 18)
             } else {
-                List(displayed.reversed()) { entry in
-                    logRow(entry)
+                List(rows.reversed()) { entry in
+                    logRow(
+                        entry,
+                        includeDate: includeDate,
+                        resolvedAccountName: resolvedAccountName(for: entry, namesByID: accountNamesByID)
+                    )
                         .listRowBackground(Self.levelColor(entry.level).map { $0.opacity(0.06) } ?? Color.clear)
                         .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                 }
@@ -128,23 +164,42 @@ struct LogsPane: View {
         .padding(.horizontal, 24)
         .padding(.top, 18)
         .padding(.bottom, 24)
-        .onChange(of: accountNames) { _, names in
-            if accountFilter != Self.allAccountsTag && !names.contains(accountFilter) {
-                accountFilter = Self.allAccountsTag
+        .onChange(of: accountOptions.map(\.id)) { _, ids in
+            if let selected = model.logAccountFilterID, !ids.contains(selected) {
+                model.logAccountFilterID = nil
             }
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
         }
     }
 
-    private func logRow(_ entry: LogEntry) -> some View {
+    private func resolvedAccountName(for entry: LogEntry, namesByID: [Int64: String]) -> String? {
+        if let uid = entry.accountID, let current = namesByID[uid], !current.isEmpty {
+            return current
+        }
+        if let name = entry.accountName, !name.isEmpty {
+            return name
+        }
+        return nil
+    }
+
+    private func logRow(_ entry: LogEntry, includeDate: Bool, resolvedAccountName: String?) -> some View {
         let tint = Self.levelColor(entry.level)
+        let timestamp = includeDate
+            ? Self.multiDayTimestampFormatter.string(from: entry.date)
+            : Self.sameDayTimestampFormatter.string(from: entry.date)
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(entry.date.formatted(date: .omitted, time: .standard))
+            Text(timestamp)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
             if let tint {
                 Image(systemName: entry.level == "error" ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
                     .font(.caption2)
                     .foregroundStyle(tint)
+                    .fixedSize(horizontal: true, vertical: false)
                     .accessibilityLabel(entry.level == "error" ? "错误" : "警告")
             }
             Text(entry.category)
@@ -153,7 +208,8 @@ struct LogsPane: View {
                 .padding(.vertical, 2)
                 .background(Color.primary.opacity(0.08), in: Capsule())
                 .foregroundStyle(.secondary)
-            if let name = entry.accountName, !name.isEmpty {
+                .fixedSize(horizontal: true, vertical: false)
+            if let name = resolvedAccountName, !name.isEmpty {
                 Text(name)
                     .font(.caption2.weight(.medium))
                     .lineLimit(1)
@@ -161,14 +217,30 @@ struct LogsPane: View {
                     .padding(.vertical, 2)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(Color.accentColor)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             Text(entry.message)
                 .font(.callout)
                 .foregroundStyle(tint ?? Color.primary)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
     }
+
+    private static let sameDayTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private static let multiDayTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        return formatter
+    }()
 
     private static func levelColor(_ level: String) -> Color? {
         switch level {
@@ -178,10 +250,10 @@ struct LogsPane: View {
         }
     }
 
-    private static func exportLine(_ entry: LogEntry) -> String {
+    private static func exportLine(_ entry: LogEntry, resolvedName: String?) -> String {
         var parts = ["\(entry.date.formatted())", "[\(entry.category)]"]
         if entry.level != "info" { parts.append("[\(entry.level)]") }
-        if let name = entry.accountName, !name.isEmpty { parts.append("[\(name)]") }
+        if let name = resolvedName ?? entry.accountName, !name.isEmpty { parts.append("[\(name)]") }
         parts.append(entry.message)
         return parts.joined(separator: " ")
     }
@@ -268,25 +340,64 @@ struct HelpSheet: View {
 
 struct LoginSheet: View {
     let flow: LoginFlow
+    var targetAccount: Account? = nil
     @Environment(\.dismiss) private var dismiss
+
+    private var isMismatchError: Bool {
+        flow.status.contains("不同") || flow.status.contains("不匹配") || flow.status.contains("已重置")
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("登录 B 站").font(.headline)
-                    Text(flow.status).font(.callout).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let target = targetAccount {
+                            HStack(spacing: 8) {
+                                Text("重新登录：\(target.displayName)")
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                Text("UID \(target.id)")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        } else {
+                            Text("登录 B 站").font(.headline)
+                        }
+                        Text(flow.status)
+                            .font(.callout)
+                            .foregroundStyle(isMismatchError ? Color.orange : Color.secondary)
+                    }
+                    Spacer()
+                    Button("验证登录") { flow.check() }
+                    Button("取消") { flow.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
                 }
-                Spacer()
-                Button("验证登录", action: flow.check)
-                Button("取消") { flow.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+
+                if let target = targetAccount, isMismatchError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.clockwise.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("已自动清空并重置二维码页面，请直接使用目标账号（\(target.displayName) · UID \(target.id)）重新扫码即可。")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
             }
             .padding()
             Divider()
             WebSurface(site: flow.site)
         }
         .frame(width: 690, height: 480)
-        .onDisappear(perform: flow.cancel)
+        .onDisappear { flow.cancel() }
     }
 }
 
@@ -314,7 +425,7 @@ struct PlayerSheet: View {
                 WebSurface(site: playback)
             }
         }
-        .frame(width: 860, height: 540)
+        .frame(width: 780, height: 500)
     }
 
     private var playbackStatusText: String {
@@ -353,6 +464,7 @@ struct AboutSheet: View {
                             .padding(.vertical, 3)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                             .foregroundStyle(Color.accentColor)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Text(AppMetadata.subtitle)
                         .font(.callout)
@@ -392,6 +504,7 @@ struct AboutSheet: View {
                         .padding(.vertical, 2)
                         .background(Color.primary.opacity(0.08), in: Capsule())
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 HStack(spacing: 8) {
@@ -485,13 +598,16 @@ struct AboutSheet: View {
             EmptyView()
         case let .updateAvailable(info):
             HStack(spacing: 6) {
-                Button("重试") { updater.checkForUpdates() }
+                Button("重新检查") { updater.checkForUpdates() }
                     .controlSize(.small)
                 Button("前往下载") { openURL(info.htmlURL) }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .controlSize(.small)
             }
+        case .failed:
+            Button("重试") { updater.checkForUpdates() }
+                .controlSize(.small)
         default:
             Button("检查更新") { updater.checkForUpdates() }
                 .controlSize(.small)

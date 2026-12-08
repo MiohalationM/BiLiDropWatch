@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum AutoClaimPolicy: String, Codable, Sendable, Equatable, CaseIterable {
     case immediate
@@ -209,6 +210,8 @@ public struct WatchTimingConfig: Sendable {
     public let serverRateWindow: TimeInterval
     public let taskMonitorFailureThreshold: Int
     public let clockOffsetNow: @Sendable () -> TimeInterval
+    public let autoClaimFailureBackoffs: [TimeInterval]
+    public let autoClaimMaxDailyAttempts: Int
 
     public init(
         watchStartInterval: TimeInterval = 1.0 / 3.0,
@@ -220,7 +223,9 @@ public struct WatchTimingConfig: Sendable {
         discoveryRetryTTL: TimeInterval = 60.0,
         serverRateWindow: TimeInterval = 180.0,
         taskMonitorFailureThreshold: Int = 2,
-        clockOffsetNow: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        clockOffsetNow: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        autoClaimFailureBackoffs: [TimeInterval] = [60.0, 300.0, 1800.0],
+        autoClaimMaxDailyAttempts: Int = 5
     ) {
         self.watchStartInterval = watchStartInterval
         self.reconnectBackoff = reconnectBackoff
@@ -232,6 +237,8 @@ public struct WatchTimingConfig: Sendable {
         self.serverRateWindow = serverRateWindow
         self.taskMonitorFailureThreshold = taskMonitorFailureThreshold
         self.clockOffsetNow = clockOffsetNow
+        self.autoClaimFailureBackoffs = autoClaimFailureBackoffs
+        self.autoClaimMaxDailyAttempts = autoClaimMaxDailyAttempts
     }
 
     public static let standard = WatchTimingConfig()
@@ -249,6 +256,68 @@ private struct RoomOfflineSignal: Error, Sendable {
     let room: RoomInfo
 }
 
+private struct AutoClaimFailureState: Sendable {
+    var failureCount: Int
+    var backoffUntil: TimeInterval
+    var notifiedFailure: Bool
+}
+
+private final class TimeoutRaceBox: Sendable {
+    private struct State: Sendable {
+        var continuation: CheckedContinuation<Bool, Never>?
+        var resolved = false
+        var pendingResult: Bool?
+        var waiterTask: Task<Void, Never>?
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func install(
+        continuation: CheckedContinuation<Bool, Never>,
+        waiter: Task<Void, Never>,
+        timeout: Task<Void, Never>
+    ) {
+        let immediate: (CheckedContinuation<Bool, Never>, Bool)? = lock.withLock { state in
+            state.waiterTask = waiter
+            state.timeoutTask = timeout
+            if state.resolved, let result = state.pendingResult {
+                state.pendingResult = nil
+                state.waiterTask = nil
+                state.timeoutTask = nil
+                return (continuation, result)
+            }
+            state.continuation = continuation
+            return nil
+        }
+        if let (cont, result) = immediate {
+            waiter.cancel()
+            timeout.cancel()
+            cont.resume(returning: result)
+        }
+    }
+
+    func resolve(_ result: Bool) {
+        let action: (CheckedContinuation<Bool, Never>?, Task<Void, Never>?, Task<Void, Never>?) = lock.withLock { state in
+            guard !state.resolved else { return (nil, nil, nil) }
+            state.resolved = true
+            let cont = state.continuation
+            state.continuation = nil
+            if cont == nil {
+                state.pendingResult = result
+            }
+            let w = state.waiterTask
+            let t = state.timeoutTask
+            state.waiterTask = nil
+            state.timeoutTask = nil
+            return (cont, w, t)
+        }
+        action.1?.cancel()
+        action.2?.cancel()
+        action.0?.resume(returning: result)
+    }
+}
+
 /// Multi-threaded headless watch guard + decoupled task monitor + serialized batch claimer for one Bilibili account.
 public actor LiveWatcher {
     public typealias ClientFactory = @Sendable (_ cookie: String, _ isWatchRoute: Bool) -> any BilibiliWatchClient
@@ -257,6 +326,7 @@ public actor LiveWatcher {
     private var options: WatchOptions
     public var configuredThreads: Int { options.watchThreads }
     private let timing: WatchTimingConfig
+    private let sessionPool: BilibiliSessionPool?
     private let clientFactory: ClientFactory
     private let sleepFn: Sleeper
     private let connectionStartPacer: ConnectionStartPacer
@@ -270,7 +340,9 @@ public actor LiveWatcher {
     private var isWaitingForLive = false
     private var watchWorkersActive = false
     private var networkOffline = false
+    private var lastAppliedNetworkEpoch: UInt64?
     private var wakeEpoch: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0
     private var workerGeneration: UInt64 = 0
     private var room: RoomInfo?
     private var lastRoomCheckAt: Date?
@@ -295,6 +367,7 @@ public actor LiveWatcher {
 
     // Activity & task state
     private var activityTrackingIDs: [String] = []
+    private var activityClaimTaskIDs = Set<String>()
     private var activityMetaByID: [String: ActivityTaskNode] = [:]
     private var nextDiscoveryAt: TimeInterval = 0
     private var bilibiliTimeOffset: TimeInterval?
@@ -322,6 +395,7 @@ public actor LiveWatcher {
     private var lastGenericProgressAvailable = false
 
     // Claiming state
+    private static let generalClaimBackoffKey = "__general__"
     private var claimedMarkers = Set<String>()
     private var claimableTaskIDs = Set<String>()
     private var claimableIsActivity = Set<String>()
@@ -330,6 +404,7 @@ public actor LiveWatcher {
     private var generalClaimSuppressed = false
     private var autoClaimHasPendingTasks: Bool?
     private var autoClaimWaitNoticeShown = false
+    private var autoClaimFailures: [String: AutoClaimFailureState] = [:]
     private var lastClaimSummary: String?
     private var issue: String?
 
@@ -339,7 +414,7 @@ public actor LiveWatcher {
     public init(
         options: WatchOptions,
         timing: WatchTimingConfig = .standard,
-        clientFactory: @escaping ClientFactory = { cookie, _ in LiveBilibiliClient(cookieHeader: cookie) },
+        clientFactory: ClientFactory? = nil,
         sleep: @escaping Sleeper = { seconds in
             guard seconds > 0 else { return }
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -358,14 +433,23 @@ public actor LiveWatcher {
     init(
         options: WatchOptions,
         timing: WatchTimingConfig,
-        clientFactory: @escaping ClientFactory,
+        clientFactory: ClientFactory?,
         sleep: @escaping Sleeper,
         connectionStartPacer: ConnectionStartPacer,
         usesExternalRoomFeed: Bool = false
     ) {
         self.options = options
         self.timing = timing
-        self.clientFactory = clientFactory
+        if let clientFactory {
+            self.sessionPool = nil
+            self.clientFactory = clientFactory
+        } else {
+            let pool = BilibiliSessionPool()
+            self.sessionPool = pool
+            self.clientFactory = { cookie, isRoute in
+                pool.makeClient(cookieHeader: cookie, isWatchRoute: isRoute)
+            }
+        }
         self.sleepFn = sleep
         self.connectionStartPacer = connectionStartPacer
         self.usesExternalRoomFeed = usesExternalRoomFeed
@@ -385,8 +469,11 @@ public actor LiveWatcher {
         watchWorkersActive = false
         lastRoomCheckAt = nil
         pendingSharedRoom = nil
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
         workerGeneration &+= 1
         wakeEpoch &+= 1
+        autoClaimFailures.removeAll()
         issue = nil
         heartbeatCount = 0
         startedAt = nil
@@ -410,12 +497,14 @@ public actor LiveWatcher {
 
         mainTask = Task { [weak self] in
             guard let self else { return }
-            await self.runGuardLoop()
+            await self.runGuardLoop(generation: generation)
         }
     }
 
     public func stop() {
         stopRequested = true
+        sessionGeneration &+= 1
+        let staleWorkerGen = workerGeneration
         workerGeneration &+= 1
         isWaitingForLive = false
         watchWorkersActive = false
@@ -429,6 +518,9 @@ public actor LiveWatcher {
         externalFeedParkTask = nil
         cancelAllActiveSleeps()
         cancelAllOfflineWaits()
+        Task { [connectionStartPacer, accountID = options.accountID] in
+            await connectionStartPacer.cancelAll(accountID: accountID, upToGeneration: staleWorkerGen)
+        }
         stoppingTasks += [mainTask, taskMonitorTask].compactMap { $0 } + watchTasks
         mainTask?.cancel()
         mainTask = nil
@@ -437,28 +529,41 @@ public actor LiveWatcher {
         taskMonitorTask?.cancel()
         taskMonitorTask = nil
         claimTask?.cancel()
+        sessionPool?.invalidateRouteSessions()
         runningState = false
         emit("挂宝", "正在停止挂宝")
     }
 
     public func waitForStop(timeout: TimeInterval = 2.0) async -> Bool {
-        let tasksToWait = stoppingTasks + [mainTask, taskMonitorTask, claimTask].compactMap { $0 } + watchTasks
+        let drainedStopping = stoppingTasks
         stoppingTasks.removeAll()
+        let tasksToWait = drainedStopping + [mainTask, taskMonitorTask, claimTask].compactMap { $0 } + watchTasks
         guard !tasksToWait.isEmpty else { return !runningState }
-        let completed = await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                for t in tasksToWait {
-                    await t.value
+        let clampedSeconds = max(0.01, min(timeout, 3600.0))
+        let timeoutNs = UInt64(clampedSeconds * 1_000_000_000)
+        let race = TimeoutRaceBox()
+        let completed = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let waiter = Task {
+                    for t in tasksToWait {
+                        await t.value
+                    }
+                    race.resolve(true)
                 }
-                return true
+                let timer = Task {
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    race.resolve(false)
+                }
+                race.install(continuation: continuation, waiter: waiter, timeout: timer)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1_000_000_000))
-                return false
+        } onCancel: {
+            race.resolve(false)
+        }
+        if !completed && !drainedStopping.isEmpty {
+            stoppingTasks.append(contentsOf: drainedStopping)
+            if stoppingTasks.count > 2000 {
+                stoppingTasks.removeFirst(stoppingTasks.count - 2000)
             }
-            let first = await group.next() ?? true
-            group.cancelAll()
-            return first
         }
         return completed && !runningState
     }
@@ -476,7 +581,7 @@ public actor LiveWatcher {
             emit("领奖", "自动领取已关闭；已完成奖励将等待手动领取")
             return
         }
-        let hasClaimable = !claimableTaskIDs.isEmpty || claimableGeneral
+        let hasClaimable = hasAutoClaimEligibleTasks()
         if shouldDeferAutoClaimForPendingTasks {
             autoClaimWaitNoticeShown = true
             emit("领奖", "自动领取已开启：将等待当前所有观看任务完成后统一领取")
@@ -488,7 +593,7 @@ public actor LiveWatcher {
         } else {
             emit("领奖", "自动领取已开启：检测到全部任务完成后会自动领取")
         }
-        if hasClaimable && runningState && !networkOffline {
+        if hasClaimable && runningState && !networkOffline && !loginExpired {
             startAutoClaimIfNeeded()
         }
     }
@@ -501,8 +606,8 @@ public actor LiveWatcher {
         case .immediate:
             autoClaimWaitNoticeShown = false
             emit("领奖", "自动领取策略已切换为：达标即领")
-            let hasClaimable = !claimableTaskIDs.isEmpty || claimableGeneral
-            if options.autoClaim && hasClaimable && runningState && !networkOffline {
+            let hasClaimable = hasAutoClaimEligibleTasks()
+            if options.autoClaim && hasClaimable && runningState && !networkOffline && !loginExpired {
                 startAutoClaimIfNeeded()
             }
         case .whenAllCompleted:
@@ -524,15 +629,21 @@ public actor LiveWatcher {
         applyRoomInfo(roomInfo, checkedAt: checkedAt)
     }
 
-    public func setNetworkAvailable(_ available: Bool) async {
-        applyNetworkAvailable(available, emitLog: true)
+    public func setNetworkAvailable(_ available: Bool, epoch: UInt64? = nil) async {
+        applyNetworkAvailable(available, epoch: epoch, emitLog: true)
     }
 
-    func setNetworkAvailable(_ available: Bool, emitLog: Bool) {
-        applyNetworkAvailable(available, emitLog: emitLog)
+    func setNetworkAvailable(_ available: Bool, epoch: UInt64? = nil, emitLog: Bool) {
+        applyNetworkAvailable(available, epoch: epoch, emitLog: emitLog)
     }
 
-    private func applyNetworkAvailable(_ available: Bool, emitLog: Bool) {
+    private func applyNetworkAvailable(_ available: Bool, epoch: UInt64?, emitLog: Bool) {
+        if let epoch {
+            if let last = lastAppliedNetworkEpoch, epoch <= last {
+                return
+            }
+            lastAppliedNetworkEpoch = epoch
+        }
         let offline = !available
         guard networkOffline != offline else { return }
         networkOffline = offline
@@ -577,7 +688,12 @@ public actor LiveWatcher {
     }
 
     public func claimCompletedTasks() {
-        startClaimTask(.batch, logIfRunning: true)
+        startClaimTask(.batch(manual: true), logIfRunning: true)
+    }
+
+    public func claimCompletedTasksAndWait() async {
+        let task = startClaimTask(.batch(manual: true), logIfRunning: true) ?? claimTask
+        await task?.value
     }
 
     public func claimSingleTask(taskID: String, isActivityTask: Bool? = nil) async {
@@ -591,13 +707,23 @@ public actor LiveWatcher {
 
         var upID = lastUpID
         if upID == nil || upID == 0 {
-            if let info = try? await client.getRoomInfo(roomID: options.roomID), info.anchorUID > 0 {
-                room = info
-                upID = info.anchorUID
-                lastUpID = upID
+            do {
+                let info = try await client.getRoomInfo(roomID: options.roomID)
+                if info.anchorUID > 0 {
+                    room = info
+                    upID = info.anchorUID
+                    lastUpID = upID
+                }
+            } catch {
+                if isLoginExpiredError(error) {
+                    let msg = "领取失败：\(claimTaskLabel(taskID))：\(friendlyError(error))"
+                    lastClaimSummary = msg
+                    markLoginExpired(message: friendlyError(error))
+                    return
+                }
             }
         }
-        guard !stopRequested, !Task.isCancelled else { return }
+        guard !stopRequested, !loginExpired, !Task.isCancelled else { return }
         guard let upID, upID > 0 else {
             emit("领奖", "缺少主播 UID，暂时无法领取")
             return
@@ -621,10 +747,15 @@ public actor LiveWatcher {
             guard !stopRequested, !Task.isCancelled else { return }
             let msg = "领取失败：\(label)：\(friendlyError(error))"
             lastClaimSummary = msg
+            if isLoginExpiredError(error) {
+                markLoginExpired(message: friendlyError(error))
+                return
+            }
+            _ = recordAutoClaimFailure(for: taskID)
             emit("领奖", msg, level: "warning", notify: true)
         }
 
-        if !stopRequested, !Task.isCancelled {
+        if !stopRequested, !loginExpired, !Task.isCancelled {
             _ = await checkActivityTaskProgress(client: client, announceClaimable: false)
         }
     }
@@ -646,15 +777,21 @@ public actor LiveWatcher {
                 _ = await checkActivityTaskProgress(client: client, announceClaimable: true)
             }
         } catch {
+            if isLoginExpiredError(error) {
+                markLoginExpired(message: friendlyError(error))
+                return
+            }
             emit("奖励", "刷新进度失败：\(friendlyError(error))")
         }
     }
 
     public func rediscoverTasksOnce() async {
         activityTrackingIDs = []
+        activityClaimTaskIDs.removeAll()
         activityMetaByID = [:]
         claimableTaskIDs = []
         completedUnreceivedTaskIDs = []
+        autoClaimFailures.removeAll()
         nextDiscoveryAt = 0
         emit("奖励", "正在重新识别活动任务")
 
@@ -768,49 +905,110 @@ public actor LiveWatcher {
 
     // MARK: - Main Guard & Watch Workers
 
-    private func runGuardLoop() async {
-        let client = clientFactory(options.cookie, false)
+    private func isLoginExpiredError(_ error: Error) -> Bool {
+        guard let apiError = error as? BilibiliAPIError else { return false }
+        switch apiError {
+        case .notLoggedIn, .missingCSRF:
+            return true
+        case .apiError(let code, _):
+            return code == -101
+        default:
+            return false
+        }
+    }
+
+    private func markLoginExpired(message: String, level: String = "warning") {
+        guard !loginExpired && !stopRequested else { return }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalMessage = trimmed.isEmpty ? "登录状态已失效，请重新登录" : trimmed
+        loginExpired = true
+        loginVerified = false
+        issue = finalMessage
+        isWaitingForLive = false
+        watchWorkersActive = false
+        runningState = false
+        if startedAt != nil && stoppedAt == nil {
+            stoppedAt = Date()
+        }
+        pauseActiveWatchClock()
+        for id in 1...options.watchThreads {
+            setWorkerStatus(id, .temporaryFailure, message: "登录已过期，请重新登录")
+        }
+        teardownWatchWorkers()
+        if let monitor = taskMonitorTask {
+            monitor.cancel()
+            stoppingTasks.append(monitor)
+            taskMonitorTask = nil
+        }
+        externalFeedParkTask?.cancel()
+        externalFeedParkTask = nil
+        if let main = mainTask {
+            main.cancel()
+            stoppingTasks.append(main)
+            mainTask = nil
+        }
+        claimTask?.cancel()
+        if stoppingTasks.count > 2000 {
+            stoppingTasks.removeFirst(stoppingTasks.count - 2000)
+        }
+        cancelAllActiveSleeps()
+        cancelAllOfflineWaits()
+        emit("账号", finalMessage, level: level, notify: true)
+    }
+
+    private func runGuardLoop(generation: UInt64) async {
+        var client: (any BilibiliWatchClient)? = clientFactory(options.cookie, false)
         defer {
-            Task { await client.close() }
-            pauseActiveWatchClock()
-            runningState = false
-            isWaitingForLive = false
+            if let activeClient = client {
+                Task { await activeClient.close() }
+            }
+            if generation == sessionGeneration {
+                pauseActiveWatchClock()
+                runningState = false
+                isWaitingForLive = false
+            }
         }
 
         // Verify login first
-        while !stopRequested && !Task.isCancelled {
+        while !stopRequested && !Task.isCancelled && generation == sessionGeneration {
             await waitWhileNetworkOffline()
-            guard !stopRequested && !Task.isCancelled else { return }
+            guard !stopRequested && !Task.isCancelled && generation == sessionGeneration else { return }
+            guard let activeClient = client else { return }
             do {
-                let info = try await client.checkLogin()
+                let info = try await activeClient.checkLogin()
+                guard !stopRequested && !Task.isCancelled && generation == sessionGeneration else { return }
                 if !info.loggedIn {
-                    loginExpired = true
-                    issue = info.message
-                    for id in 1...options.watchThreads {
-                        setWorkerStatus(id, .temporaryFailure, message: "登录已过期，请重新登录")
-                    }
-                    emit("账号", info.message, level: "error", notify: true)
+                    markLoginExpired(message: info.message, level: "error")
                     return
                 }
                 loginVerified = true
                 emit("账号", "已确认账号：\(info.uname)")
                 break
             } catch {
-                if error is CancellationError || stopRequested || Task.isCancelled { return }
+                if error is CancellationError || stopRequested || Task.isCancelled || generation != sessionGeneration { return }
+                if isLoginExpiredError(error) {
+                    markLoginExpired(message: friendlyError(error), level: "error")
+                    return
+                }
                 if networkOffline { continue }
                 emit("账号", "账号状态检查暂不可用，稍后自动重试：\(friendlyError(error))")
                 guard await interruptibleSleep(10) else { return }
             }
         }
 
-        guard !stopRequested && !Task.isCancelled else { return }
+        guard !stopRequested && !Task.isCancelled && generation == sessionGeneration && !loginExpired else { return }
 
         if usesExternalRoomFeed {
+            if let activeClient = client {
+                client = nil
+                await activeClient.close()
+            }
+            guard !stopRequested && !Task.isCancelled && generation == sessionGeneration && !loginExpired else { return }
             if let pending = pendingSharedRoom {
                 pendingSharedRoom = nil
                 applyRoomInfo(pending.room, checkedAt: pending.checkedAt)
             }
-            while !stopRequested && !Task.isCancelled {
+            while !stopRequested && !Task.isCancelled && generation == sessionGeneration && !loginExpired {
                 let park = Task<Void, Never> {
                     _ = try? await Task.sleep(for: .seconds(3600))
                 }
@@ -825,15 +1023,20 @@ public actor LiveWatcher {
             return
         }
 
-        while !stopRequested && !Task.isCancelled {
+        while !stopRequested && !Task.isCancelled && generation == sessionGeneration && !loginExpired {
             await waitWhileNetworkOffline()
-            guard !stopRequested && !Task.isCancelled else { return }
+            guard !stopRequested && !Task.isCancelled && generation == sessionGeneration && !loginExpired else { return }
+            guard let activeClient = client else { return }
             do {
-                let roomInfo = try await client.getRoomInfo(roomID: options.roomID)
-                guard !stopRequested && !Task.isCancelled else { return }
+                let roomInfo = try await activeClient.getRoomInfo(roomID: options.roomID)
+                guard !stopRequested && !Task.isCancelled && generation == sessionGeneration && !loginExpired else { return }
                 applyRoomInfo(roomInfo, checkedAt: Date())
             } catch {
-                if error is CancellationError || stopRequested || Task.isCancelled { return }
+                if error is CancellationError || stopRequested || Task.isCancelled || generation != sessionGeneration { return }
+                if isLoginExpiredError(error) {
+                    markLoginExpired(message: friendlyError(error))
+                    return
+                }
                 if !networkOffline {
                     emit("挂宝", "直播间状态更新失败：\(friendlyError(error))")
                 }
@@ -856,9 +1059,10 @@ public actor LiveWatcher {
         guard roomInfo.roomID > 0 else { return }
 
         if taskMonitorTask == nil {
+            let gen = sessionGeneration
             taskMonitorTask = Task { [weak self] in
                 guard let self else { return }
-                await self.runTaskMonitorLoop()
+                await self.runTaskMonitorLoop(generation: gen)
             }
         }
 
@@ -911,9 +1115,13 @@ public actor LiveWatcher {
     }
 
     private func teardownWatchWorkers() {
+        let staleWorkerGen = workerGeneration
         workerGeneration &+= 1
         watchWorkersActive = false
         pauseActiveWatchClock()
+        Task { [connectionStartPacer, accountID = options.accountID] in
+            await connectionStartPacer.cancelAll(accountID: accountID, upToGeneration: staleWorkerGen)
+        }
         guard !watchTasks.isEmpty else { return }
         for task in watchTasks {
             task.cancel()
@@ -923,6 +1131,7 @@ public actor LiveWatcher {
             stoppingTasks.removeFirst(stoppingTasks.count - 2000)
         }
         watchTasks.removeAll()
+        sessionPool?.invalidateRouteSessions()
     }
 
     private func startWatchWorkers(initialRoom: RoomInfo) {
@@ -981,7 +1190,7 @@ public actor LiveWatcher {
             }
 
             do {
-                try await connectionStartPacer.waitForTurn(accountID: options.accountID)
+                try await connectionStartPacer.waitForTurn(accountID: options.accountID, generation: generation)
                 guard !stopRequested && !Task.isCancelled && generation == workerGeneration else { break }
                 if networkOffline { continue }
                 if let latest = self.room, latest.roomID == currentRoom.roomID {
@@ -1017,8 +1226,20 @@ public actor LiveWatcher {
                 var workerWakeEpoch = wakeEpoch
                 setWorkerStatus(workerID, .watching, message: "正在进入直播间")
 
-                var sessionState = try await startHeartbeatSession(client: client, room: currentRoom)
+                var (sessionState, confirmedRoom) = try await startHeartbeatSession(client: client, room: currentRoom)
                 guard !stopRequested && !Task.isCancelled && generation == workerGeneration else { break }
+                currentRoom = confirmedRoom
+                if networkOffline { continue }
+                if workerWakeEpoch != wakeEpoch {
+                    if let c = routeClient {
+                        await c.close()
+                        routeClient = nil
+                    }
+                    if generation == workerGeneration && !isWaitingForLive {
+                        setWorkerStatus(workerID, .reconnecting, message: "系统唤醒，正在重新连接")
+                    }
+                    continue
+                }
                 recordHeartbeatSuccess()
                 setWorkerStatus(
                     workerID,
@@ -1044,12 +1265,23 @@ public actor LiveWatcher {
                         }
                         break
                     }
-                    if let latest = self.room, latest.roomID == currentRoom.roomID {
-                        currentRoom = latest
-                        if !currentRoom.isLive { break }
+                    if let latest = self.room, latest.roomID == currentRoom.roomID, !latest.isLive {
+                        break
                     }
                     sessionState = try await continueHeartbeatSession(client: client, room: currentRoom, state: sessionState)
                     guard !stopRequested && !Task.isCancelled && generation == workerGeneration else { break }
+                    if networkOffline { break }
+                    if workerWakeEpoch != wakeEpoch {
+                        workerWakeEpoch = wakeEpoch
+                        if let c = routeClient {
+                            await c.close()
+                            routeClient = nil
+                        }
+                        if generation == workerGeneration && !isWaitingForLive {
+                            setWorkerStatus(workerID, .reconnecting, message: "系统唤醒，正在重新连接")
+                        }
+                        break
+                    }
                     recordHeartbeatSuccess()
                     setWorkerStatus(
                         workerID,
@@ -1076,6 +1308,10 @@ public actor LiveWatcher {
                 if error is CancellationError || stopRequested || Task.isCancelled || generation != workerGeneration {
                     return
                 }
+                if isLoginExpiredError(error) {
+                    markLoginExpired(message: friendlyError(error))
+                    return
+                }
                 if networkOffline {
                     if generation == workerGeneration && !isWaitingForLive {
                         setWorkerStatus(workerID, .reconnecting, message: "网络已断开，等待恢复后自动重连")
@@ -1098,7 +1334,7 @@ public actor LiveWatcher {
         }
     }
 
-    private func startHeartbeatSession(client: any BilibiliWatchClient, room: RoomInfo) async throws -> HeartbeatSessionState {
+    private func startHeartbeatSession(client: any BilibiliWatchClient, room: RoomInfo) async throws -> (HeartbeatSessionState, RoomInfo) {
         // Strictly match upstream order: roomEntryAction -> getInfoByRoom -> x25Kn/E
         try await client.roomEntryAction(room: room)
         let traceRoom = try await client.getRoomInfo(roomID: String(room.roomID))
@@ -1112,7 +1348,8 @@ public actor LiveWatcher {
             throw BilibiliAPIError.invalidResponse("直播间信息暂不完整，稍后重试")
         }
         let response = try await client.enterRoomHeartbeat(room: traceRoom)
-        return try validateHeartbeatValues(response, fallback: nil, sequence: 1)
+        let state = try validateHeartbeatValues(response, fallback: nil, sequence: 1)
+        return (state, traceRoom)
     }
 
     private func continueHeartbeatSession(
@@ -1191,36 +1428,67 @@ public actor LiveWatcher {
 
     // MARK: - Decoupled Task Monitor
 
-    private func runTaskMonitorLoop() async {
+    private func runTaskMonitorLoop(generation: UInt64) async {
         let client = clientFactory(options.cookie, false)
         defer { Task { await client.close() } }
 
-        while !stopRequested && !Task.isCancelled {
+        while !stopRequested && !Task.isCancelled && !loginExpired && generation == sessionGeneration {
             await waitWhileNetworkOffline()
-            guard !stopRequested && !Task.isCancelled else { return }
+            guard !stopRequested && !Task.isCancelled && !loginExpired && generation == sessionGeneration else { return }
             if let upID = lastUpID, upID > 0 {
-                await pollTaskFeatures(client: client, upID: upID)
+                await pollTaskFeatures(client: client, upID: upID, expectedSessionGeneration: generation)
             }
+            guard !stopRequested && !Task.isCancelled && !loginExpired && generation == sessionGeneration else { return }
             if networkOffline { continue }
             guard await interruptibleSleep(TimeInterval(options.checkInterval)) else { return }
         }
     }
 
-    private func pollTaskFeatures(client: any BilibiliWatchClient, upID: Int64) async {
-        let foundActivity = await checkActivityTaskProgress(client: client, announceClaimable: true)
+    private func isSessionStale(_ expectedSessionGeneration: UInt64?) -> Bool {
+        if let expected = expectedSessionGeneration, expected != sessionGeneration {
+            return true
+        }
+        return false
+    }
+
+    private func pollTaskFeatures(
+        client: any BilibiliWatchClient,
+        upID: Int64,
+        expectedSessionGeneration: UInt64? = nil
+    ) async {
+        guard !loginExpired && !isSessionStale(expectedSessionGeneration) else { return }
+        _ = await checkActivityTaskProgress(
+            client: client,
+            announceClaimable: true,
+            expectedSessionGeneration: expectedSessionGeneration
+        )
+        guard !stopRequested && !Task.isCancelled && !loginExpired && !isSessionStale(expectedSessionGeneration) else { return }
         let activityAvailable = lastActivityProgressAvailable
         let hasActivityTasks = !activityTrackingIDs.isEmpty
 
         let shouldCheckGeneric = !hasActivityTasks || !activityAvailable
-        var foundGeneric = false
         if shouldCheckGeneric && !networkOffline {
-            foundGeneric = await checkGenericUserTasks(client: client, upID: upID, announceClaimable: true)
+            _ = await checkGenericUserTasks(
+                client: client,
+                upID: upID,
+                announceClaimable: true,
+                expectedSessionGeneration: expectedSessionGeneration
+            )
         }
+        guard !stopRequested && !Task.isCancelled && !loginExpired && !isSessionStale(expectedSessionGeneration) else { return }
         let genericAvailable = shouldCheckGeneric ? lastGenericProgressAvailable : false
-        let foundExplicit = networkOffline ? false : await checkExplicitManualTaskIDs(client: client, upID: upID, announceClaimable: true)
+        let foundExplicit = networkOffline
+            ? false
+            : await checkExplicitManualTaskIDs(
+                client: client,
+                upID: upID,
+                announceClaimable: true,
+                expectedSessionGeneration: expectedSessionGeneration
+            )
+        guard !stopRequested && !Task.isCancelled && !loginExpired && !isSessionStale(expectedSessionGeneration) else { return }
         recordTaskMonitorHealth(available: activityAvailable || (!hasActivityTasks && genericAvailable) || foundExplicit)
 
-        if !networkOffline && options.autoClaim && (foundActivity || foundGeneric || foundExplicit) {
+        if !networkOffline && !loginExpired && options.autoClaim && hasAutoClaimEligibleTasks() {
             if shouldDeferAutoClaimForPendingTasks {
                 if !autoClaimWaitNoticeShown {
                     autoClaimWaitNoticeShown = true
@@ -1251,7 +1519,11 @@ public actor LiveWatcher {
         }
     }
 
-    private func discoverActivityTaskIDsIfDue(client: any BilibiliWatchClient, force: Bool) async -> [String] {
+    private func discoverActivityTaskIDsIfDue(
+        client: any BilibiliWatchClient,
+        force: Bool,
+        expectedSessionGeneration: UInt64? = nil
+    ) async -> [String] {
         let now = timing.clockOffsetNow()
         if !force && now < nextDiscoveryAt {
             return activityTrackingIDs
@@ -1263,6 +1535,7 @@ public actor LiveWatcher {
                 roomID: options.roomID,
                 activityURL: options.activityURL
             )
+            guard !isSessionStale(expectedSessionGeneration) else { return activityTrackingIDs }
             if let serverTime = discovery.serverTime {
                 let firstSync = bilibiliTimeOffset == nil
                 bilibiliTimeOffset = serverTime - Date().timeIntervalSince1970
@@ -1277,7 +1550,21 @@ public actor LiveWatcher {
             }
 
             let previousIDs = Set(activityTrackingIDs)
+            let currentIDs = Set(discovery.trackingTaskIDs)
+            let previousClaimIDs = activityClaimTaskIDs
+            let currentClaimIDs = Set(discovery.claimTaskIDs)
+            let staleIDs = previousIDs.subtracting(currentIDs)
+                .union(previousClaimIDs.subtracting(currentClaimIDs))
+            if !staleIDs.isEmpty {
+                claimableTaskIDs.subtract(staleIDs)
+                claimableIsActivity.subtract(staleIDs)
+                completedUnreceivedTaskIDs.subtract(staleIDs)
+                for staleID in staleIDs {
+                    autoClaimFailures.removeValue(forKey: staleID)
+                }
+            }
             activityTrackingIDs = discovery.trackingTaskIDs
+            activityClaimTaskIDs = currentClaimIDs
             var meta: [String: ActivityTaskNode] = [:]
             for node in discovery.tasks {
                 meta[node.id] = node
@@ -1286,13 +1573,17 @@ public actor LiveWatcher {
                 }
             }
             activityMetaByID = meta
-            if Set(discovery.trackingTaskIDs) != previousIDs && !discovery.trackingTaskIDs.isEmpty {
+            if currentIDs != previousIDs && !discovery.trackingTaskIDs.isEmpty {
                 emit("奖励", "已识别到活动奖励（共 \(discovery.tasks.count) 项），将自动同步进度")
             }
             nextDiscoveryAt = timing.clockOffsetNow() + (discovery.trackingTaskIDs.isEmpty ? timing.discoveryRetryTTL : timing.discoverySuccessTTL)
             return discovery.trackingTaskIDs
         } catch {
-            if error is CancellationError { return activityTrackingIDs }
+            if error is CancellationError || isSessionStale(expectedSessionGeneration) { return activityTrackingIDs }
+            if isLoginExpiredError(error) {
+                markLoginExpired(message: friendlyError(error))
+                return activityTrackingIDs
+            }
             if !networkOffline {
                 emit("奖励", "暂未读取到活动任务，稍后会自动重试：\(friendlyError(error))")
             }
@@ -1301,9 +1592,18 @@ public actor LiveWatcher {
         }
     }
 
-    private func checkActivityTaskProgress(client: any BilibiliWatchClient, announceClaimable: Bool) async -> Bool {
+    private func checkActivityTaskProgress(
+        client: any BilibiliWatchClient,
+        announceClaimable: Bool,
+        expectedSessionGeneration: UInt64? = nil
+    ) async -> Bool {
         lastActivityProgressAvailable = false
-        let discovered = await discoverActivityTaskIDsIfDue(client: client, force: false)
+        let discovered = await discoverActivityTaskIDsIfDue(
+            client: client,
+            force: false,
+            expectedSessionGeneration: expectedSessionGeneration
+        )
+        guard !loginExpired && !isSessionStale(expectedSessionGeneration) else { return false }
         var taskIDs: [String] = []
         var seen = Set<String>()
         for id in (discovered.isEmpty ? options.manualTaskIDs : discovered) + options.manualTaskIDs {
@@ -1313,6 +1613,7 @@ public actor LiveWatcher {
 
         do {
             let (rawNodes, trackingIDs, serverTime) = try await client.getActivityTaskProgress(taskIDs: taskIDs)
+            guard !isSessionStale(expectedSessionGeneration) else { return false }
             if let serverTime {
                 bilibiliTimeOffset = serverTime - Date().timeIntervalSince1970
             }
@@ -1329,7 +1630,12 @@ public actor LiveWatcher {
                 nowTs: nowTs
             )
         } catch {
-            if !(error is CancellationError) && !networkOffline {
+            if error is CancellationError || isSessionStale(expectedSessionGeneration) { return false }
+            if isLoginExpiredError(error) {
+                markLoginExpired(message: friendlyError(error))
+                return false
+            }
+            if !networkOffline {
                 emit("奖励", "同步活动进度失败：\(friendlyError(error))")
             }
             return false
@@ -1339,11 +1645,13 @@ public actor LiveWatcher {
     private func checkGenericUserTasks(
         client: any BilibiliWatchClient,
         upID: Int64,
-        announceClaimable: Bool
+        announceClaimable: Bool,
+        expectedSessionGeneration: UInt64? = nil
     ) async -> Bool {
         lastGenericProgressAvailable = false
         do {
             let nodes = try await client.getUserTaskProgress(upID: upID, taskID: nil)
+            guard !isSessionStale(expectedSessionGeneration) else { return false }
             guard !nodes.isEmpty else { return false }
             let nowTs = currentBilibiliTimestamp()
             let focus = ActivityParser.focusTaskNodes(nodes, nowTimestamp: nowTs)
@@ -1351,7 +1659,10 @@ public actor LiveWatcher {
             if !activityTrackingIDs.isEmpty || allTasks.contains(where: \.isActivityTask) {
                 let activityIDs = Set(allTasks.filter(\.isActivityTask).map(\.id))
                 return updateClaimableTasks(
-                    from: nodes.filter { !activityIDs.contains($0.id) },
+                    from: nodes.filter { node in
+                        guard let rawID = node.rawTaskID else { return true }
+                        return !activityIDs.contains(rawID)
+                    },
                     announceClaimable: announceClaimable
                 )
             }
@@ -1363,7 +1674,12 @@ public actor LiveWatcher {
                 nowTs: nowTs
             )
         } catch {
-            if !(error is CancellationError) && !networkOffline {
+            if error is CancellationError || isSessionStale(expectedSessionGeneration) { return false }
+            if isLoginExpiredError(error) {
+                markLoginExpired(message: friendlyError(error))
+                return false
+            }
+            if !networkOffline {
                 emit("奖励", "查询直播任务进度失败：\(friendlyError(error))")
             }
             return false
@@ -1385,6 +1701,7 @@ public actor LiveWatcher {
                 claimableTaskIDs.removeAll()
                 claimableIsActivity.removeAll()
                 completedUnreceivedTaskIDs.removeAll()
+                autoClaimFailures.removeAll()
                 claimableGeneral = false
                 generalClaimSuppressed = false
             }
@@ -1443,33 +1760,65 @@ public actor LiveWatcher {
     private func updateClaimableTasks(from nodes: [ActivityTaskNode], announceClaimable: Bool) -> Bool {
         let upKeyPrefix = lastUpID.map { "\($0):" } ?? ""
         let rewardCandidates = ActivityParser.rewardNodes(from: nodes)
-        let newlyCompletedUnreceived = Set(rewardCandidates.filter { $0.isProgressFull && !$0.isReceived }.map(\.id))
-        let appearedIDs = Set(rewardCandidates.map(\.id))
+        let identifiedNodes = rewardCandidates.filter { $0.rawTaskID != nil }
+        let generalNodes = rewardCandidates.filter { $0.rawTaskID == nil }
+
+        let newlyCompletedUnreceived = Set(
+            identifiedNodes.filter { $0.isProgressFull && !$0.isReceived }.compactMap(\.rawTaskID)
+        )
+        let appearedIDs = Set(identifiedNodes.compactMap(\.rawTaskID))
         completedUnreceivedTaskIDs.subtract(appearedIDs)
         completedUnreceivedTaskIDs.formUnion(newlyCompletedUnreceived)
 
         let previousClaimable = claimableTaskIDs
-        let claimableNodes = rewardCandidates.filter { $0.isClaimable && (upKeyPrefix.isEmpty || !claimedMarkers.contains("\(upKeyPrefix)\($0.id)")) }
-        let newClaimableIDs = Set(claimableNodes.map(\.id))
-        claimableTaskIDs.subtract(appearedIDs.subtracting(newClaimableIDs))
+        let previousClaimableGeneral = claimableGeneral
+
+        let claimableNodes = identifiedNodes.filter { node in
+            guard let tid = node.rawTaskID else { return false }
+            return node.isClaimable && (upKeyPrefix.isEmpty || !claimedMarkers.contains("\(upKeyPrefix)\(tid)"))
+        }
+        let newClaimableIDs = Set(claimableNodes.compactMap(\.rawTaskID))
+        let clearedIDs = appearedIDs.subtracting(newClaimableIDs)
+        claimableTaskIDs.subtract(clearedIDs)
+        for id in clearedIDs {
+            autoClaimFailures.removeValue(forKey: id)
+        }
         claimableTaskIDs.formUnion(newClaimableIDs)
         for node in claimableNodes where node.isActivityTask {
-            claimableIsActivity.insert(node.id)
+            if let tid = node.rawTaskID {
+                claimableIsActivity.insert(tid)
+            }
         }
 
-        let newlyClaimable = claimableNodes.filter { !previousClaimable.contains($0.id) }
-        if announceClaimable && !newlyClaimable.isEmpty {
-            let count = newlyClaimable.count
+        let generalClaimable = generalNodes.contains(where: \.isClaimable)
+        if !generalNodes.isEmpty && !generalClaimable {
+            claimableGeneral = false
+            generalClaimSuppressed = false
+            autoClaimFailures.removeValue(forKey: Self.generalClaimBackoffKey)
+        } else if generalClaimable && !generalClaimSuppressed {
+            claimableGeneral = true
+        }
+
+        let newlyClaimableIdentifiedCount = claimableNodes.filter { node in
+            guard let tid = node.rawTaskID else { return false }
+            return !previousClaimable.contains(tid)
+        }.count
+        let newlyClaimableGeneralCount = (claimableGeneral && !previousClaimableGeneral)
+            ? generalNodes.filter(\.isClaimable).count
+            : 0
+        let newlyClaimableCount = newlyClaimableIdentifiedCount + newlyClaimableGeneralCount
+
+        if announceClaimable && newlyClaimableCount > 0 {
             if options.autoClaim {
                 if shouldDeferAutoClaimForPendingTasks {
-                    emit("领奖", "检测到 \(count) 个奖励可以领取；自动领取将等待所有观看任务完成后统一进行", notify: true)
+                    emit("领奖", "检测到 \(newlyClaimableCount) 个奖励可以领取；自动领取将等待所有观看任务完成后统一进行", notify: true)
                 } else if options.autoClaimPolicy == .immediate {
-                    emit("领奖", "检测到 \(count) 个奖励可以领取，正在立即领取", notify: true)
+                    emit("领奖", "检测到 \(newlyClaimableCount) 个奖励可以领取，正在立即领取", notify: true)
                 } else {
-                    emit("领奖", "检测到 \(count) 个奖励可以领取，正在排队领取", notify: true)
+                    emit("领奖", "检测到 \(newlyClaimableCount) 个奖励可以领取，正在排队领取", notify: true)
                 }
             } else {
-                emit("领奖", "检测到 \(count) 个奖励可以领取；自动领取已关闭，请点击“立即领奖”", notify: true)
+                emit("领奖", "检测到 \(newlyClaimableCount) 个奖励可以领取；自动领取已关闭，请点击“立即领奖”", notify: true)
             }
         }
 
@@ -1548,17 +1897,55 @@ public actor LiveWatcher {
     // MARK: - Reward Claiming
 
     private enum ClaimRequest {
-        case batch
+        case batch(manual: Bool)
         case single(id: String, isActivity: Bool?)
     }
 
+    private func isAutoClaimBackedOff(_ key: String, at now: TimeInterval) -> Bool {
+        guard let state = autoClaimFailures[key] else { return false }
+        return now < state.backoffUntil
+    }
+
+    private func hasAutoClaimEligibleTasks(at now: TimeInterval? = nil) -> Bool {
+        let current = now ?? timing.clockOffsetNow()
+        if claimableGeneral && !isAutoClaimBackedOff(Self.generalClaimBackoffKey, at: current) {
+            return true
+        }
+        return claimableTaskIDs.contains { !isAutoClaimBackedOff($0, at: current) }
+    }
+
+    /// Records a claim failure for `key` and returns `true` only on the first failure notification for `key`.
+    private func recordAutoClaimFailure(for key: String) -> Bool {
+        let now = timing.clockOffsetNow()
+        var state = autoClaimFailures[key] ?? AutoClaimFailureState(failureCount: 0, backoffUntil: 0, notifiedFailure: false)
+        state.failureCount += 1
+        let maxAttempts = max(1, timing.autoClaimMaxDailyAttempts)
+        if state.failureCount >= maxAttempts {
+            state.backoffUntil = .infinity
+        } else if !timing.autoClaimFailureBackoffs.isEmpty {
+            let idx = min(state.failureCount - 1, timing.autoClaimFailureBackoffs.count - 1)
+            let delay = max(0, timing.autoClaimFailureBackoffs[idx])
+            state.backoffUntil = now + delay
+        } else {
+            state.backoffUntil = now + 60.0
+        }
+        let shouldNotify = !state.notifiedFailure
+        state.notifiedFailure = true
+        autoClaimFailures[key] = state
+        return shouldNotify
+    }
+
+    private func clearAutoClaimFailure(for key: String) {
+        autoClaimFailures.removeValue(forKey: key)
+    }
+
     private func startAutoClaimIfNeeded() {
-        startClaimTask(.batch, logIfRunning: false)
+        startClaimTask(.batch(manual: false), logIfRunning: false)
     }
 
     @discardableResult
     private func startClaimTask(_ request: ClaimRequest, logIfRunning: Bool) -> Task<Void, Never>? {
-        guard !stopRequested, !Task.isCancelled else { return nil }
+        guard !stopRequested, !loginExpired, !Task.isCancelled else { return nil }
         guard claimTask == nil else {
             if logIfRunning { emit("领奖", "正在领奖，请稍候") }
             return nil
@@ -1573,49 +1960,65 @@ public actor LiveWatcher {
 
     private func runClaim(_ request: ClaimRequest) async {
         defer { claimTask = nil }
-        guard !stopRequested, !Task.isCancelled else { return }
+        guard !stopRequested, !loginExpired, !Task.isCancelled else { return }
         switch request {
-        case .batch:
-            await runBatchClaim()
+        case .batch(let manual):
+            await runBatchClaim(isManual: manual)
         case let .single(id, isActivity):
             await runSingleClaim(taskID: id, isActivityTask: isActivity)
         }
     }
 
-    public func awaitClaimForTest() async {
+    func awaitClaimForTest() async {
         await claimTask?.value
     }
 
-    private func runBatchClaim() async {
+    private func runBatchClaim(isManual: Bool) async {
         let client = clientFactory(options.cookie, false)
         defer { Task { await client.close() } }
 
         var upID = lastUpID
         if upID == nil || upID == 0 {
-            if let info = try? await client.getRoomInfo(roomID: options.roomID), info.anchorUID > 0 {
-                self.room = info
-                upID = info.anchorUID
-                self.lastUpID = upID
+            do {
+                let info = try await client.getRoomInfo(roomID: options.roomID)
+                if info.anchorUID > 0 {
+                    self.room = info
+                    upID = info.anchorUID
+                    self.lastUpID = upID
+                }
+            } catch {
+                if isLoginExpiredError(error) {
+                    markLoginExpired(message: friendlyError(error))
+                    return
+                }
             }
         }
+        guard !stopRequested, !loginExpired, !Task.isCancelled else { return }
         guard let upID, upID > 0 else {
             emit("领奖", "缺少主播 UID，暂时无法领取")
             return
         }
 
-        guard !stopRequested, !Task.isCancelled else { return }
-        let progressAvailable = await refreshClaimableTasks(client: client, upID: upID, announceClaimable: false, logRefresh: true)
+        let progressAvailable = await refreshClaimableTasks(client: client, upID: upID, announceClaimable: false, logRefresh: isManual)
+        guard !stopRequested, !loginExpired, !Task.isCancelled else { return }
         var attempted = Set<String>()
         var generalAttempted = false
         var started = false
         var newClaimed = 0
         var alreadyClaimed = 0
         var failed = 0
+        var hadNewFailure = false
         var pass = 0
 
-        while pass < 100 && !stopRequested && !Task.isCancelled {
-            let pendingIDs = claimableTaskIDs.subtracting(attempted).sorted()
-            let claimGeneral = claimableGeneral && !generalAttempted
+        while pass < 100 && !stopRequested && !loginExpired && !Task.isCancelled {
+            let now = timing.clockOffsetNow()
+            let pendingIDs = claimableTaskIDs
+                .subtracting(attempted)
+                .filter { isManual || !isAutoClaimBackedOff($0, at: now) }
+                .sorted()
+            let claimGeneral = claimableGeneral
+                && !generalAttempted
+                && (isManual || !isAutoClaimBackedOff(Self.generalClaimBackoffKey, at: now))
             guard !pendingIDs.isEmpty || claimGeneral else { break }
 
             if !started {
@@ -1626,57 +2029,89 @@ public actor LiveWatcher {
             if claimGeneral {
                 generalAttempted = true
                 do {
-                    try await client.claimUserTaskRewards(upID: upID, taskID: nil)
+                    try await claimWithRetry(label: "通用奖励") {
+                        try await client.claimUserTaskRewards(upID: upID, taskID: nil)
+                    }
                     claimableGeneral = false
                     generalClaimSuppressed = true
+                    clearAutoClaimFailure(for: Self.generalClaimBackoffKey)
                     newClaimed += 1
                 } catch let err as BilibiliAPIError where err.isAlreadyClaimed {
                     claimableGeneral = false
                     generalClaimSuppressed = true
+                    clearAutoClaimFailure(for: Self.generalClaimBackoffKey)
                     alreadyClaimed += 1
                 } catch {
+                    if isLoginExpiredError(error) {
+                        lastClaimSummary = "领取失败：通用奖励：\(friendlyError(error))"
+                        markLoginExpired(message: friendlyError(error))
+                        return
+                    }
                     failed += 1
+                    if recordAutoClaimFailure(for: Self.generalClaimBackoffKey) {
+                        hadNewFailure = true
+                    }
                     emit("领奖", "领取失败：通用奖励：\(friendlyError(error))")
                 }
             }
 
             for (index, taskID) in pendingIDs.enumerated() {
-                if stopRequested || Task.isCancelled { break }
+                if stopRequested || loginExpired || Task.isCancelled { break }
                 attempted.insert(taskID)
                 let label = claimTaskLabel(taskID)
                 do {
                     let wasAlready = try await claimOneTask(client: client, upID: upID, taskID: taskID, label: label)
                     if wasAlready { alreadyClaimed += 1 } else { newClaimed += 1 }
                 } catch {
+                    if isLoginExpiredError(error) {
+                        lastClaimSummary = "领取失败：\(label)：\(friendlyError(error))"
+                        markLoginExpired(message: friendlyError(error))
+                        return
+                    }
                     failed += 1
+                    if recordAutoClaimFailure(for: taskID) {
+                        hadNewFailure = true
+                    }
                     emit("领奖", "领取失败：\(label)：\(friendlyError(error))")
                 }
                 if index < pendingIDs.count - 1 && timing.claimSubmitDelay > 0 {
                     try? await sleepFn(timing.claimSubmitDelay)
+                    if stopRequested || loginExpired || Task.isCancelled { break }
                 }
             }
 
             pass += 1
-            if stopRequested || Task.isCancelled { break }
+            if stopRequested || loginExpired || Task.isCancelled { break }
 
             var mayUnlockMore = completedUnreceivedTaskIDs.contains { id in
-                !attempted.contains(id) && !claimedMarkers.contains("\(upID):\(id)")
+                !attempted.contains(id)
+                    && !claimedMarkers.contains("\(upID):\(id)")
+                    && (isManual || !isAutoClaimBackedOff(id, at: timing.clockOffsetNow()))
             }
             let attempts = mayUnlockMore ? 3 : 1
             for _ in 0..<attempts {
                 if mayUnlockMore && timing.claimSubmitDelay > 0 {
                     try? await sleepFn(timing.claimSubmitDelay)
+                    if stopRequested || loginExpired || Task.isCancelled { break }
                 }
                 _ = await refreshClaimableTasks(client: client, upID: upID, announceClaimable: false, logRefresh: false)
-                if !claimableTaskIDs.subtracting(attempted).isEmpty { break }
+                if stopRequested || loginExpired || Task.isCancelled { return }
+                let checkNow = timing.clockOffsetNow()
+                let hasRemaining = claimableTaskIDs
+                    .subtracting(attempted)
+                    .contains { isManual || !isAutoClaimBackedOff($0, at: checkNow) }
+                if hasRemaining { break }
                 mayUnlockMore = completedUnreceivedTaskIDs.contains { id in
-                    !attempted.contains(id) && !claimedMarkers.contains("\(upID):\(id)")
+                    !attempted.contains(id)
+                        && !claimedMarkers.contains("\(upID):\(id)")
+                        && (isManual || !isAutoClaimBackedOff(id, at: checkNow))
                 }
                 if !mayUnlockMore { break }
             }
         }
 
         if !started {
+            guard isManual else { return }
             if !progressAvailable {
                 emit("领奖", "自动识别领奖暂不可用；观看计时不受影响，请打开 B 站活动页面手动领取")
             } else {
@@ -1687,7 +2122,8 @@ public actor LiveWatcher {
 
         let summary = "批量领取完成：新领取 \(newClaimed) 个，已领取过 \(alreadyClaimed) 个，失败 \(failed) 个"
         lastClaimSummary = summary
-        emit("领奖", summary, level: failed > 0 ? "warning" : "info", notify: true)
+        let shouldNotify = isManual || newClaimed > 0 || hadNewFailure || (failed == 0 && alreadyClaimed > 0)
+        emit("领奖", summary, level: failed > 0 ? "warning" : "info", notify: shouldNotify)
     }
 
     private func claimOneTask(client: any BilibiliWatchClient, upID: Int64, taskID: String, label: String) async throws -> Bool {
@@ -1695,6 +2131,7 @@ public actor LiveWatcher {
         let claimDay = ActivityParser.bilibiliDay(containing: Date(timeIntervalSince1970: currentBilibiliTimestamp()))
         if claimedMarkers.contains(marker) {
             claimableTaskIDs.remove(taskID)
+            clearAutoClaimFailure(for: taskID)
             return true
         }
         let isActivity = claimableIsActivity.contains(taskID) || activityMetaByID[taskID] != nil
@@ -1710,6 +2147,7 @@ public actor LiveWatcher {
         } catch let error as BilibiliAPIError where error.isAlreadyClaimed {
             alreadyReceived = true
         }
+        clearAutoClaimFailure(for: taskID)
         if ActivityParser.bilibiliDay(containing: Date(timeIntervalSince1970: currentBilibiliTimestamp())) == claimDay {
             claimedMarkers.insert(marker)
             claimableTaskIDs.remove(taskID)
@@ -1736,12 +2174,13 @@ public actor LiveWatcher {
     private func checkExplicitManualTaskIDs(
         client: any BilibiliWatchClient,
         upID: Int64,
-        announceClaimable: Bool
+        announceClaimable: Bool,
+        expectedSessionGeneration: UInt64? = nil
     ) async -> Bool {
         let manual = options.manualTaskIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !manual.isEmpty else { return false }
 
-        let coveredIDs = Set(allTasks.flatMap { [$0.id, $0.parentTaskID].compactMap { $0 } })
+        let coveredIDs = Set(allTasks.flatMap { [$0.rawTaskID, $0.parentTaskID].compactMap { $0 } })
         let uncovered = manual.filter { !coveredIDs.contains($0) && !claimableTaskIDs.contains($0) }
         guard !uncovered.isEmpty else { return false }
 
@@ -1750,9 +2189,10 @@ public actor LiveWatcher {
         var newlyClaimableCount = 0
 
         for taskID in uncovered {
-            if stopRequested || Task.isCancelled { break }
+            if stopRequested || loginExpired || Task.isCancelled || isSessionStale(expectedSessionGeneration) { break }
             do {
                 let nodes = try await client.getUserTaskProgress(upID: upID, taskID: taskID)
+                guard !isSessionStale(expectedSessionGeneration) else { return false }
                 guard !nodes.isEmpty else { continue }
                 for node in nodes {
                     if let idx = mergedNodes.firstIndex(where: { $0.id == node.id }) {
@@ -1760,8 +2200,8 @@ public actor LiveWatcher {
                     } else {
                         mergedNodes.append(node)
                     }
-                    if node.isClaimable && !claimedMarkers.contains("\(upID):\(node.id)") {
-                        let targetID = node.id.isEmpty ? taskID : node.id
+                    let targetID = node.rawTaskID ?? taskID
+                    if node.isClaimable && !claimedMarkers.contains("\(upID):\(targetID)") {
                         if claimableTaskIDs.insert(targetID).inserted {
                             newlyClaimableCount += 1
                         }
@@ -1769,9 +2209,12 @@ public actor LiveWatcher {
                     }
                 }
             } catch {
-                if !(error is CancellationError) {
-                    emit("奖励", "手动任务 \(taskID) 查询失败：\(friendlyError(error))")
+                if error is CancellationError || isSessionStale(expectedSessionGeneration) { return false }
+                if isLoginExpiredError(error) {
+                    markLoginExpired(message: friendlyError(error))
+                    return false
                 }
+                emit("奖励", "手动任务 \(taskID) 查询失败：\(friendlyError(error))")
             }
         }
 
@@ -1800,8 +2243,11 @@ public actor LiveWatcher {
     ) async -> Bool {
         if logRefresh { emit("领奖", "领取前刷新任务进度") }
         _ = await checkActivityTaskProgress(client: client, announceClaimable: announceClaimable)
+        guard !loginExpired else { return false }
         _ = await checkGenericUserTasks(client: client, upID: upID, announceClaimable: announceClaimable)
+        guard !loginExpired else { return false }
         let explicitFound = await checkExplicitManualTaskIDs(client: client, upID: upID, announceClaimable: announceClaimable)
+        guard !loginExpired else { return false }
         let hasActivityTasks = !activityTrackingIDs.isEmpty
         let available = lastActivityProgressAvailable || (!hasActivityTasks && lastGenericProgressAvailable) || explicitFound
         recordTaskMonitorHealth(available: available)
@@ -1814,7 +2260,7 @@ public actor LiveWatcher {
         if let meta = activityMetaByID[taskID] {
             return meta.displayName
         }
-        if let node = allTasks.first(where: { $0.id == taskID }) {
+        if let node = allTasks.first(where: { $0.rawTaskID == taskID || $0.id == taskID }) {
             return node.displayName
         }
         return "活动任务 \(taskID)"
@@ -1924,12 +2370,16 @@ public actor LiveWatcher {
         emit("挂宝", "\(room.title)（\(room.roomID)）\(room.message)\(anchor)")
     }
 
-    private func friendlyError(_ error: Error) -> String {
+    static func friendlyError(_ error: Error) -> String {
         if let api = error as? BilibiliAPIError { return api.friendlyDescription }
         if let urlErr = error as? URLError, urlErr.code == .timedOut {
             return "网络超时，程序稍后会自动重试"
         }
-        return error.localizedDescription
+        return BilibiliSigning.redactSecrets(error.localizedDescription)
+    }
+
+    private func friendlyError(_ error: Error) -> String {
+        Self.friendlyError(error)
     }
 
     private func emit(_ category: String, _ message: String, level: String = "info", notify: Bool = false) {

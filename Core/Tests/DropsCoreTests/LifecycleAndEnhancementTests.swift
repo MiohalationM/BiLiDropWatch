@@ -1138,10 +1138,10 @@ struct LifecycleAndEnhancementTests {
         #expect(becameLive)
 
         // Minute 1: burst catch-up 10 -> 20 (+10 min in 1 min = 10.0x).
+        clock.advance(by: 60)
         await backend.setActivityNodes([
             ActivityTaskNode(id: "t1", parentTaskID: "p1", taskName: "观看直播", current: 20, target: 60, taskStatus: 1, groupLabel: "DAY1")
         ])
-        clock.advance(by: 60)
         let burstSynced = try await waitUntil {
             let s = await watcher.snapshot(includeWorkers: false)
             return (s.focusedGroup?.nodes.first?.current ?? 0) >= 20 && s.sessionAverageCreditRate != nil
@@ -1160,18 +1160,18 @@ struct LifecycleAndEnhancementTests {
 
         // Next 4 active minutes (240s, evicting the initial 180s rolling window): 20 -> 24 (+4 min).
         // Whole-session gain = 14 min over 5 active minutes = 2.8x.
+        clock.advance(by: 120)
         await backend.setActivityNodes([
             ActivityTaskNode(id: "t1", parentTaskID: "p1", taskName: "观看直播", current: 22, target: 60, taskStatus: 1, groupLabel: "DAY1")
         ])
-        clock.advance(by: 120)
         _ = try await waitUntil {
             let s = await watcher.snapshot(includeWorkers: false)
             return (s.focusedGroup?.nodes.first?.current ?? 0) >= 22
         }
+        clock.advance(by: 120)
         await backend.setActivityNodes([
             ActivityTaskNode(id: "t1", parentTaskID: "p1", taskName: "观看直播", current: 24, target: 60, taskStatus: 1, groupLabel: "DAY1")
         ])
-        clock.advance(by: 120)
         let steadySynced = try await waitUntil {
             let s = await watcher.snapshot(includeWorkers: false)
             return (s.focusedGroup?.nodes.first?.current ?? 0) >= 24
@@ -1234,13 +1234,13 @@ struct LifecycleAndEnhancementTests {
         #expect(syncedInitial)
 
         // Advance 60s: A gains +6 (6.0x), B gains +2 (2.0x).
+        clock.advance(by: 60)
         await backendA.setActivityNodes([
             ActivityTaskNode(id: "t1", parentTaskID: "p1", taskName: "观看直播", current: 16, target: 60, taskStatus: 1, groupLabel: "DAY1")
         ])
         await backendB.setActivityNodes([
             ActivityTaskNode(id: "t1", parentTaskID: "p1", taskName: "观看直播", current: 12, target: 60, taskStatus: 1, groupLabel: "DAY1")
         ])
-        clock.advance(by: 60)
 
         let bothRated = try await waitUntil {
             let s = await coord.snapshot(includeWorkers: false)

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Network
+import UserNotifications
 
 /// Observes macOS network path availability on a dedicated utility queue and notifies `@MainActor` on state transitions.
 @MainActor
@@ -149,6 +150,40 @@ final class SystemWakeObserver {
 
     deinit {
         box.clear()
+    }
+}
+
+/// Handles macOS `UNUserNotificationCenter` presentation and click-to-activate forwarding.
+final class NotificationCenterDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var onActivateMainWindow: (@MainActor @Sendable () -> Void)?
+
+    func setOnActivateMainWindow(_ handler: (@MainActor @Sendable () -> Void)?) {
+        lock.withLock {
+            onActivateMainWindow = handler
+        }
+    }
+
+    func install() {
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let callback = lock.withLock { onActivateMainWindow }
+        if let callback {
+            await callback()
+        }
     }
 }
 

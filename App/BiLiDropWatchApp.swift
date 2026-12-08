@@ -2,47 +2,110 @@ import AppKit
 import DropsCore
 import SwiftUI
 
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = Workspace()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if model.onActivateMainWindow == nil {
+            model.onActivateMainWindow = { [weak self] in
+                guard let self else { return }
+                self.model.setMainWindowVisible(true)
+                if let win = NSApp.windows.first(where: { $0.identifier?.rawValue.contains("workspace") == true }) {
+                    win.makeKeyAndOrderFront(nil)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        model.performInitialStartupIfNeeded()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model.refreshIdleProgressIfStale()
+        model.refreshNotificationAuthorizationStatus()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            model.onActivateMainWindow?()
+        }
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.guarding else { return .terminateNow }
+        return confirmQuitWhileGuarding() ? .terminateNow : .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model.stop()
+    }
+
+    private func confirmQuitWhileGuarding() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "正在后台挂宝，确定要退出吗？"
+        alert.informativeText = "退出 \(AppMetadata.appName) 将停止当前挂宝任务（\(model.activeGuardingAccountsSummary)）。若只想关闭界面并在后台继续挂宝，直接关闭主窗口即可。"
+        alert.addButton(withTitle: "取消")
+        let quitButton = alert.addButton(withTitle: "停止并退出")
+        quitButton.hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}
+
 @main
 struct BiLiDropWatchApp: App {
-    @State private var model = Workspace()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    private var model: Workspace { appDelegate.model }
 
     var body: some Scene {
         Window(AppMetadata.appName, id: "workspace") {
-            WorkspaceRootView(model: model)
+            WorkspaceRootView(model: model, onOpenMainWindow: { openMainWindow() })
                 .frame(minWidth: 820, minHeight: 620)
-                .task {
-                    model.refreshAllCookieHealth()
-                    model.refresh()
-                }
-                .task {
-                    await model.refreshAtBilibiliDayBoundary()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    model.refreshIdleProgressIfStale()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    model.stop()
-                }
         }
         .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 1080, height: 760)
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("关于 \(AppMetadata.appName)") {
+                    openMainWindow()
                     model.aboutSheetPresented = true
                 }
                 Button("检查更新…") {
+                    openMainWindow()
                     model.aboutSheetPresented = true
                     model.updater.checkForUpdates()
                 }
             }
             CommandGroup(after: .toolbar) {
-                Button("刷新进度", action: model.refresh)
+                Button("刷新进度") { model.refresh() }
                     .keyboardShortcut("r")
                     .disabled(model.refreshing || model.roomID == nil)
+                Divider()
+                Button("挂宝") {
+                    openMainWindow()
+                    model.page = .activity
+                }
+                .keyboardShortcut("1")
+                Button("账号") {
+                    openMainWindow()
+                    model.page = .accounts
+                }
+                .keyboardShortcut("2")
+                Button("日志") {
+                    openMainWindow()
+                    model.page = .logs
+                }
+                .keyboardShortcut("3")
             }
             CommandGroup(replacing: .help) {
-                Button("\(AppMetadata.appName) 使用说明") { model.helpSheetPresented = true }
+                Button("\(AppMetadata.appName) 使用说明") {
+                    openMainWindow()
+                    model.helpSheetPresented = true
+                }
                 Divider()
                 Button("访问 GitHub 仓库") { NSWorkspace.shared.open(AppMetadata.repositoryURL) }
                 Button("问题反馈…") { NSWorkspace.shared.open(AppMetadata.issuesURL) }
@@ -50,11 +113,11 @@ struct BiLiDropWatchApp: App {
         }
 
         MenuBarExtra {
-            MenuBarPopoverView(model: model)
+            MenuBarPopoverView(model: model, onOpenMainWindow: { openMainWindow() })
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: menuBarSymbol)
-                if let text = model.menuBarStatusText {
+                if let text = menuBarLabelText {
                     Text(text)
                         .monospacedDigit()
                 }
@@ -63,21 +126,40 @@ struct BiLiDropWatchApp: App {
         .menuBarExtraStyle(.window)
     }
 
+    private func openMainWindow() {
+        model.setMainWindowVisible(true)
+        openWindow(id: "workspace")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     private var menuBarSymbol: String {
         if model.uiNetworkOffline { return "wifi.slash" }
         if model.uiIsWaitingForLive { return "moon.stars" }
-        return model.guarding ? "sparkles" : "gift"
+        if model.guarding { return "sparkles" }
+        if model.isAutoStartStandby { return "bolt.badge.clock" }
+        return "gift"
+    }
+
+    private var menuBarLabelText: String? {
+        if let text = model.menuBarStatusText {
+            return text
+        }
+        if model.isAutoStartStandby {
+            return "待机"
+        }
+        return nil
     }
 }
 
 private struct WorkspaceRootView: View {
     @Bindable var model: Workspace
+    let onOpenMainWindow: () -> Void
     @Environment(\.openURL) private var openURL
     @State private var notificationPopoverPresented = false
 
     var body: some View {
         ZStack {
-            if model.isMainWindowVisible {
+            if !model.isMainWindowClosed {
                 AtmosphericCanvasView(
                     isGuarding: model.guarding,
                     hasClaimable: model.needsManualClaimAttention
@@ -90,9 +172,12 @@ private struct WorkspaceRootView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .onAppear {
+            model.onActivateMainWindow = onOpenMainWindow
+        }
         .background(
-            WindowVisibilityObserver { visible in
-                model.setMainWindowVisible(visible)
+            WindowVisibilityObserver { visible, closed in
+                model.setMainWindowVisible(visible, windowClosed: closed)
             }
             .frame(width: 0, height: 0)
         )
@@ -148,11 +233,11 @@ private struct WorkspaceRootView: View {
                 } label: {
                     Label(
                         "通知设置",
-                        systemImage: model.notificationPrefs.enabled ? "bell.badge.fill" : "bell"
+                        systemImage: notificationBellSymbol
                     )
                     .labelStyle(.iconOnly)
                 }
-                .help(model.notificationPrefs.enabled ? "系统通知已开启 · 点击调整通知类别" : "系统通知已关闭 · 点击设置")
+                .help(notificationBellHelp)
                 .popover(isPresented: $notificationPopoverPresented, arrowEdge: .bottom) {
                     NotificationSettingsPopover(model: model)
                 }
@@ -178,13 +263,25 @@ private struct WorkspaceRootView: View {
         .sheet(isPresented: Binding(get: { model.login != nil }, set: { shown in
             if !shown { model.login?.cancel(); model.login = nil }
         })) {
-            if let flow = model.login { LoginSheet(flow: flow) }
+            if let flow = model.login {
+                LoginSheet(flow: flow, targetAccount: model.reloginTargetAccount)
+            }
         }
         .sheet(isPresented: Binding(get: { model.activity != nil }, set: { if !$0 { model.activity = nil } })) {
             if let activity = model.activity {
                 VStack(spacing: 0) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("B 站活动页").font(.headline)
+                        if let account = model.account {
+                            Text(account.displayName)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         Spacer()
                         if let url = model.activityURL {
                             Button("在浏览器打开") { openURL(url) }
@@ -196,7 +293,7 @@ private struct WorkspaceRootView: View {
                     Divider()
                     WebSurface(site: activity)
                 }
-                .frame(width: 820, height: 600)
+                .frame(width: 780, height: 560)
             }
         }
         .sheet(isPresented: $model.playerSheetPresented, onDismiss: { model.stopPlayback() }) {
@@ -208,6 +305,16 @@ private struct WorkspaceRootView: View {
         .sheet(isPresented: $model.aboutSheetPresented) {
             AboutSheet(updater: model.updater)
         }
+    }
+
+    private var notificationBellSymbol: String {
+        if model.isNotificationDenied { return "bell.slash" }
+        return model.notificationPrefs.enabled ? "bell.badge.fill" : "bell"
+    }
+
+    private var notificationBellHelp: String {
+        if model.isNotificationDenied { return "系统通知权限被拒绝 · 点击前往系统设置开启" }
+        return model.notificationPrefs.enabled ? "系统通知已开启 · 点击调整通知类别" : "系统通知已关闭 · 点击设置"
     }
 
     private var guardIndicatorColor: Color {
@@ -287,7 +394,7 @@ private struct WorkspaceRootView: View {
 
 private struct MenuBarPopoverView: View {
     @Bindable var model: Workspace
-    @Environment(\.openWindow) private var openWindow
+    let onOpenMainWindow: () -> Void
 
     var body: some View {
         let stats = model.menuBarProgress
@@ -303,7 +410,7 @@ private struct MenuBarPopoverView: View {
                             .font(.caption)
                             .foregroundStyle(info.isLive ? .green : (model.uiIsWaitingForLive ? .indigo : .secondary))
                     } else {
-                        Text(model.guarding ? "正在后台挂宝" : "尚未开始挂宝")
+                        Text(model.guarding ? "正在后台挂宝" : (model.isAutoStartStandby ? "待机监听开播中" : "尚未开始挂宝"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -317,11 +424,30 @@ private struct MenuBarPopoverView: View {
                         .padding(.vertical, 2)
                         .background(pill.color.opacity(0.16), in: Capsule())
                         .foregroundStyle(pill.color)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if model.isAutoStartStandby {
+                    Label("待机监听中", systemImage: "bolt.badge.clock")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
 
             if stats.target > 0 || stats.totalCount > 0 {
                 VStack(alignment: .leading, spacing: 5) {
+                    if let displayAccount = model.menuBarDisplayAccountName, !displayAccount.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.fill")
+                                .font(.caption2)
+                            Text("当前展示：\(displayAccount)")
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
                     if stats.target > 0 && stats.hasConfirmedProgress {
                         ProgressView(value: min(max(stats.current, 0), stats.target), total: stats.target)
                     }
@@ -335,7 +461,9 @@ private struct MenuBarPopoverView: View {
                         }
                         Spacer()
                         if let remaining = stats.remaining, remaining > 0 {
-                            Text("差 \(ActivityParser.formatMinutes(remaining))m")
+                            let formatted = ActivityParser.formatMinutes(remaining)
+                            Text("差 \(formatted)m")
+                                .accessibilityLabel("还差 \(formatted) 分钟")
                         } else if stats.allClaimed {
                             Text(multiSummary.unfinishedCount > 0 ? "当前号已领完" : "已领完")
                                 .foregroundStyle(.green)
@@ -415,9 +543,7 @@ private struct MenuBarPopoverView: View {
 
             HStack {
                 Button("打开主窗口") {
-                    model.setMainWindowVisible(true)
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "workspace")
+                    onOpenMainWindow()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
@@ -425,7 +551,6 @@ private struct MenuBarPopoverView: View {
                 Spacer()
 
                 Button("退出 \(AppMetadata.appName)") {
-                    model.stop()
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.plain)
@@ -436,6 +561,7 @@ private struct MenuBarPopoverView: View {
         .padding(14)
         .frame(width: 300)
         .onAppear {
+            model.onActivateMainWindow = onOpenMainWindow
             model.refreshIdleProgressIfStale()
         }
     }
@@ -447,8 +573,20 @@ private struct MenuBarPopoverView: View {
     }
 
     private func roomStatusText(_ info: RoomInfo) -> String {
-        if info.isLive { return "直播中" }
-        return model.uiIsWaitingForLive ? "未开播 · 等待开播中" : "未开播"
+        info.isLive ? "直播中" : "未开播"
+    }
+
+    private var reloginTargetUIDForMenuBar: Int64? {
+        if let selected = model.selectedID,
+           model.accountsNeedingLogin.contains(selected) || model.guardStatus(for: selected)?.loginExpired == true {
+            return selected
+        }
+        if let expired = model.participatingAccounts.first(where: {
+            model.accountsNeedingLogin.contains($0.id) || model.guardStatus(for: $0.id)?.loginExpired == true
+        }) {
+            return expired.id
+        }
+        return model.selectedID
     }
 
     private var popoverETAText: String? {
@@ -527,9 +665,9 @@ private struct MenuBarPopoverView: View {
         case .signIn, .relogin:
             HStack(spacing: 8) {
                 Button(state.primary == .signIn ? "前往主窗口登录" : "前往主窗口重新登录") {
-                    model.setMainWindowVisible(true)
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "workspace")
+                    onOpenMainWindow()
+                    let replacingUID: Int64? = state.primary == .relogin ? reloginTargetUIDForMenuBar : nil
+                    model.requestOpenLoginFromMenuBar(replacing: replacingUID)
                 }
                 .dashboardActionButton(prominent: true, tint: state.primary == .signIn ? .accentColor : .orange)
             }
@@ -561,9 +699,10 @@ private struct MenuBarPopoverView: View {
     }
 }
 
-/// Observes the hosting `NSWindow` lifecycle so closing the singleton `Window` scene unmounts the heavy view graph.
+/// Observes the hosting `NSWindow` lifecycle for adaptive telemetry polling (occlusion/miniaturize)
+/// and memory reclamation when the singleton `Window` scene is closed.
 private struct WindowVisibilityObserver: NSViewRepresentable {
-    let onVisibilityChange: @MainActor (Bool) -> Void
+    let onVisibilityChange: @MainActor (_ visible: Bool, _ windowClosed: Bool) -> Void
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
@@ -597,8 +736,9 @@ private struct WindowVisibilityObserver: NSViewRepresentable {
             }
         }
 
-        var onVisibilityChange: (@MainActor (Bool) -> Void)?
+        var onVisibilityChange: (@MainActor (_ visible: Bool, _ windowClosed: Bool) -> Void)?
         private weak var observedWindow: NSWindow?
+        private var windowIsClosed = false
         private let tokenBox = TokenBox()
 
         override func viewDidMoveToWindow() {
@@ -610,39 +750,58 @@ private struct WindowVisibilityObserver: NSViewRepresentable {
             if observedWindow === newWindow { return }
             tokenBox.clear()
             observedWindow = newWindow
+            windowIsClosed = false
             guard let win = newWindow else { return }
 
             let center = NotificationCenter.default
             let reportVisible: @Sendable (Notification) -> Void = { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let current = self.observedWindow, current.isVisible else { return }
-                    self.onVisibilityChange?(true)
+                    guard let self, let current = self.observedWindow,
+                          current.isVisible, !current.isMiniaturized else { return }
+                    self.windowIsClosed = false
+                    self.onVisibilityChange?(true, false)
                 }
             }
             let reportClosed: @Sendable (Notification) -> Void = { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.onVisibilityChange?(false)
+                    guard let self else { return }
+                    self.windowIsClosed = true
+                    self.onVisibilityChange?(false, true)
+                }
+            }
+            let reportMiniaturized: @Sendable (Notification) -> Void = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.windowIsClosed else { return }
+                    self.onVisibilityChange?(false, false)
                 }
             }
             let reportOcclusion: @Sendable (Notification) -> Void = { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, let current = self.observedWindow else { return }
-                    if current.isVisible && current.occlusionState.contains(.visible) {
-                        self.onVisibilityChange?(true)
+                    let actuallyVisible = current.isVisible
+                        && !current.isMiniaturized
+                        && current.occlusionState.contains(.visible)
+                    if actuallyVisible {
+                        self.windowIsClosed = false
+                        self.onVisibilityChange?(true, false)
+                    } else if !self.windowIsClosed {
+                        self.onVisibilityChange?(false, false)
                     }
                 }
             }
 
             tokenBox.replace(with: [
                 center.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main, using: reportClosed),
+                center.addObserver(forName: NSWindow.didMiniaturizeNotification, object: win, queue: .main, using: reportMiniaturized),
                 center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main, using: reportVisible),
                 center.addObserver(forName: NSWindow.didBecomeMainNotification, object: win, queue: .main, using: reportVisible),
                 center.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: win, queue: .main, using: reportVisible),
                 center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: win, queue: .main, using: reportOcclusion),
             ])
-            if win.isVisible {
-                onVisibilityChange?(true)
-            }
+            let initiallyVisible = win.isVisible
+                && !win.isMiniaturized
+                && win.occlusionState.contains(.visible)
+            onVisibilityChange?(initiallyVisible, false)
         }
 
         deinit {

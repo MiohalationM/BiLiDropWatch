@@ -7,7 +7,6 @@ public struct MultiAccountWatchSnapshot: Sendable, Equatable {
     public let totalAccepted: Int
     public let totalConfiguredRoutes: Int
     public let totalHeartbeats: Int
-    public let combinedServerCreditRate: Double?
     public let activeAccountCount: Int
     public let expiredAccountCount: Int
     public let perAccountConfiguredRoutes: Int?
@@ -32,7 +31,6 @@ public struct MultiAccountWatchSnapshot: Sendable, Equatable {
         totalAccepted: Int,
         totalConfiguredRoutes: Int,
         totalHeartbeats: Int,
-        combinedServerCreditRate: Double?,
         activeAccountCount: Int = 0,
         expiredAccountCount: Int = 0,
         perAccountConfiguredRoutes: Int? = nil,
@@ -56,7 +54,6 @@ public struct MultiAccountWatchSnapshot: Sendable, Equatable {
         self.totalAccepted = totalAccepted
         self.totalConfiguredRoutes = totalConfiguredRoutes
         self.totalHeartbeats = totalHeartbeats
-        self.combinedServerCreditRate = combinedServerCreditRate
         self.activeAccountCount = activeAccountCount
         self.expiredAccountCount = expiredAccountCount
         self.perAccountConfiguredRoutes = perAccountConfiguredRoutes
@@ -101,7 +98,7 @@ public actor MultiAccountWatcher {
 
     private var children: [ChildEntry] = []
     private let timing: WatchTimingConfig
-    private let clientFactory: LiveWatcher.ClientFactory
+    private let clientFactory: LiveWatcher.ClientFactory?
     private let connectionStartPacer: ConnectionStartPacer
     private let claimStaggerSeconds: TimeInterval
     private let sleepFn: LiveWatcher.Sleeper
@@ -109,6 +106,7 @@ public actor MultiAccountWatcher {
     private var runningState = false
     private var startCompleted = false
     private var networkOffline = false
+    private var networkEpoch: UInt64 = 0
     private var startTask: Task<Void, Never>?
     private var claimTask: Task<Void, Never>?
     private var roomPollerTasks: [String: Task<Void, Never>] = [:]
@@ -128,7 +126,7 @@ public actor MultiAccountWatcher {
         optionsList: [WatchOptions],
         staggerSeconds: TimeInterval = 2.0,
         timing: WatchTimingConfig = .standard,
-        clientFactory: @escaping LiveWatcher.ClientFactory = { cookie, _ in LiveBilibiliClient(cookieHeader: cookie) },
+        clientFactory: LiveWatcher.ClientFactory? = nil,
         sleep: @escaping LiveWatcher.Sleeper = { seconds in
             guard seconds > 0 else { return }
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -198,12 +196,29 @@ public actor MultiAccountWatcher {
         for accountID in initialIDs {
             if stopRequested || Task.isCancelled { return }
             guard let item = children.first(where: { $0.accountID == accountID }) else { continue }
-            if networkOffline {
-                await item.watcher.setNetworkAvailable(false, emitLog: false)
+            if networkOffline || networkEpoch > 0 {
+                let available = !networkOffline
+                let epoch = networkEpoch
+                await item.watcher.setNetworkAvailable(available, epoch: epoch, emitLog: false)
+            }
+            if stopRequested || Task.isCancelled || !children.contains(where: { $0.watcher === item.watcher }) {
+                await item.watcher.stop()
+                if stopRequested || Task.isCancelled { return }
+                continue
             }
             await item.watcher.start()
+            if stopRequested || Task.isCancelled || !children.contains(where: { $0.watcher === item.watcher }) {
+                await item.watcher.stop()
+                if stopRequested || Task.isCancelled { return }
+                continue
+            }
             if let cached = latestRoomByID[item.roomID] {
                 await item.watcher.receiveSharedRoomInfo(cached.room, checkedAt: cached.checkedAt)
+                if stopRequested || Task.isCancelled || !children.contains(where: { $0.watcher === item.watcher }) {
+                    await item.watcher.stop()
+                    if stopRequested || Task.isCancelled { return }
+                    continue
+                }
             }
         }
     }
@@ -285,19 +300,30 @@ public actor MultiAccountWatcher {
         children.append(entry)
         completedAccountSessionStats.removeValue(forKey: options.accountID)
 
-        if networkOffline {
-            await watcher.setNetworkAvailable(false, emitLog: false)
+        if networkOffline || networkEpoch > 0 {
+            let available = !networkOffline
+            let epoch = networkEpoch
+            await watcher.setNetworkAvailable(available, epoch: epoch, emitLog: false)
+        }
+
+        guard children.contains(where: { $0.watcher === watcher }) else {
+            await watcher.stop()
+            return false
         }
 
         if runningState && !stopRequested {
             await watcher.start()
-            if stopRequested {
+            if stopRequested || Task.isCancelled || !children.contains(where: { $0.watcher === watcher }) {
                 await watcher.stop()
                 return false
             }
             ensureRoomPoller(for: options.roomID)
             if let cached = latestRoomByID[options.roomID] {
                 await watcher.receiveSharedRoomInfo(cached.room, checkedAt: cached.checkedAt)
+                if stopRequested || Task.isCancelled || !children.contains(where: { $0.watcher === watcher }) {
+                    await watcher.stop()
+                    return false
+                }
             }
             coordinatorEvents.append(AccountLogEvent(
                 accountID: options.accountID,
@@ -384,14 +410,17 @@ public actor MultiAccountWatcher {
         children.append(entry)
         completedAccountSessionStats.removeValue(forKey: options.accountID)
 
-        if networkOffline {
-            await watcher.setNetworkAvailable(false, emitLog: false)
+        if networkOffline || networkEpoch > 0 {
+            let available = !networkOffline
+            let epoch = networkEpoch
+            await watcher.setNetworkAvailable(available, epoch: epoch, emitLog: false)
         }
 
-        if shouldStart && !stopRequested && accountReplaceEpoch[options.accountID] == epoch {
+        let stillAttached = children.contains(where: { $0.watcher === watcher })
+        if shouldStart && !stopRequested && !Task.isCancelled && accountReplaceEpoch[options.accountID] == epoch && stillAttached {
             runningState = true
             await watcher.start()
-            if stopRequested || accountReplaceEpoch[options.accountID] != epoch {
+            if stopRequested || Task.isCancelled || accountReplaceEpoch[options.accountID] != epoch || !children.contains(where: { $0.watcher === watcher }) {
                 await watcher.stop()
                 if accountReplaceEpoch[options.accountID] != epoch {
                     children.removeAll { $0.watcher === watcher }
@@ -401,14 +430,24 @@ public actor MultiAccountWatcher {
             ensureRoomPoller(for: options.roomID)
             if let cached = latestRoomByID[options.roomID] {
                 await watcher.receiveSharedRoomInfo(cached.room, checkedAt: cached.checkedAt)
+                if stopRequested || Task.isCancelled || accountReplaceEpoch[options.accountID] != epoch || !children.contains(where: { $0.watcher === watcher }) {
+                    await watcher.stop()
+                    if accountReplaceEpoch[options.accountID] != epoch {
+                        children.removeAll { $0.watcher === watcher }
+                    }
+                    return false
+                }
             }
             coordinatorEvents.append(AccountLogEvent(
                 accountID: options.accountID,
                 accountName: options.accountName,
                 event: WatchLogEvent(category: "账号", message: "已更新登录凭据并重新加入挂宝（\(options.watchThreads) 路并发）")
             ))
-        } else if accountReplaceEpoch[options.accountID] != epoch {
-            children.removeAll { $0.watcher === watcher }
+        } else if accountReplaceEpoch[options.accountID] != epoch || !stillAttached || (shouldStart && (stopRequested || Task.isCancelled)) {
+            await watcher.stop()
+            if accountReplaceEpoch[options.accountID] != epoch {
+                children.removeAll { $0.watcher === watcher }
+            }
             return false
         } else {
             coordinatorEvents.append(AccountLogEvent(
@@ -495,6 +534,8 @@ public actor MultiAccountWatcher {
         let offline = !available
         guard networkOffline != offline else { return }
         networkOffline = offline
+        networkEpoch &+= 1
+        let epoch = networkEpoch
         if offline {
             cancelAllPollerSleeps()
             if runningState && !stopRequested {
@@ -517,7 +558,8 @@ public actor MultiAccountWatcher {
         }
         let watchers = children.map(\.watcher)
         for watcher in watchers {
-            await watcher.setNetworkAvailable(available, emitLog: false)
+            if networkEpoch != epoch { break }
+            await watcher.setNetworkAvailable(available, epoch: epoch, emitLog: false)
         }
     }
 
@@ -565,7 +607,17 @@ public actor MultiAccountWatcher {
         }
     }
 
-    public func awaitClaimForTest() async {
+    public func claimCompletedTasksAndWait(accountIDs: Set<Int64>? = nil) async {
+        claimCompletedTasks(accountIDs: accountIDs)
+        await claimTask?.value
+        let targets = children.filter { accountIDs?.contains($0.accountID) ?? true }
+        for item in targets {
+            if stopRequested || Task.isCancelled { return }
+            await item.watcher.awaitClaimForTest()
+        }
+    }
+
+    func awaitClaimForTest() async {
         await claimTask?.value
     }
 
@@ -616,7 +668,6 @@ public actor MultiAccountWatcher {
 
         let totalHeartbeats = activeSnapshots.reduce(0) { $0 + $1.heartbeatCount }
         let rates = activeSnapshots.compactMap(\.serverCreditRate)
-        let combinedRate = rates.isEmpty ? nil : rates.reduce(0, +)
         let averageRate = rates.isEmpty ? nil : rates.reduce(0, +) / Double(rates.count)
         let rateRange: ClosedRange<Double>? = if let minRate = rates.min(), let maxRate = rates.max() {
             minRate...maxRate
@@ -715,7 +766,6 @@ public actor MultiAccountWatcher {
             totalAccepted: totalAccepted,
             totalConfiguredRoutes: totalConfiguredRoutes,
             totalHeartbeats: totalHeartbeats,
-            combinedServerCreditRate: combinedRate,
             activeAccountCount: activeAccountCount,
             expiredAccountCount: expiredCount,
             perAccountConfiguredRoutes: perAccountConfiguredRoutes,
@@ -827,7 +877,7 @@ public actor MultiAccountWatcher {
                 if let old = client {
                     await old.close()
                 }
-                client = clientFactory(activeEntry.cookie, false)
+                client = clientFactory?(activeEntry.cookie, false) ?? LiveBilibiliClient(cookieHeader: activeEntry.cookie)
                 clientOwnerAccountID = activeEntry.accountID
             }
 
@@ -947,11 +997,7 @@ public actor MultiAccountWatcher {
     }
 
     private func friendlyError(_ error: Error) -> String {
-        if let api = error as? BilibiliAPIError { return api.friendlyDescription }
-        if let urlErr = error as? URLError, urlErr.code == .timedOut {
-            return "网络超时，程序稍后会自动重试"
-        }
-        return error.localizedDescription
+        LiveWatcher.friendlyError(error)
     }
 
     private func computeNetworkBadge(
