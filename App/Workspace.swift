@@ -1480,11 +1480,19 @@ final class Workspace {
         notificationPrefs.enabled = enabled
     }
 
+    private nonisolated static func currentNotificationAuthorizationStatus() async -> UNAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                continuation.resume(returning: settings.authorizationStatus)
+            }
+        }
+    }
+
     func refreshNotificationAuthorizationStatus() {
         Task { [weak self] in
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            let status = await Self.currentNotificationAuthorizationStatus()
             guard let self else { return }
-            let denied = settings.authorizationStatus == .denied
+            let denied = status == .denied
             if self.isNotificationDenied != denied {
                 self.isNotificationDenied = denied
             }
@@ -1501,9 +1509,9 @@ final class Workspace {
         Task { [weak self] in
             let granted = try? await UNUserNotificationCenter.current()
                 .requestAuthorization(options: [.alert, .sound])
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            let status = await Self.currentNotificationAuthorizationStatus()
             guard let self else { return }
-            let denied = settings.authorizationStatus == .denied
+            let denied = status == .denied
             if self.isNotificationDenied != denied {
                 self.isNotificationDenied = denied
             }
